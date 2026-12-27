@@ -26,3 +26,14 @@ test('Lion adapter reads only intended GET endpoint and rejects missing freshnes
 test('Alpaca read-only refuses unconfigured account before making requests',async()=>{const a=await alpacaSnapshot(t,{},()=>{throw Error('unexpected request')});assert.equal(a.status,'NOT_CONFIGURED')});
 test('Alpaca clock and account GET calls never reach live endpoint or orders',async()=>{const calls=[];const mock=async(url,o)=>{calls.push([url,o.method]);return {ok:true,json:async()=>url.endsWith('/account')?{id:'paperfixture',status:'ACTIVE'}:{is_open:false}}};const d=await alpacaSnapshot(t,{VWPO_ALPACA_KEY:'fixture',VWPO_ALPACA_SECRET:'fixture'},mock);assert.equal(d.status,'CLOSED');assert.deepEqual(calls,[['https://paper-api.alpaca.markets/v2/account','GET'],['https://paper-api.alpaca.markets/v2/clock','GET']])});
 test('no trade on empty feed, no synthetic results',()=>{const s=step(newState(),{source:'Lion',status:'UNAVAILABLE',rows:[]},t);assert.deepEqual(s.accounts.map(a=>a.cash),[500,500]);assert.ok(s.watchlist.every(x=>!x.qualified&&x.price===null))});
+test('qualified continuation buys fractional quantities within each independent $125 position cap',()=>{
+ const b=(time,p,v=1000)=>({time,open:p-.1,high:p+.05,low:p-.13,close:p,volume:v}),c=[];
+ for(let i=0;i<25;i++)c.push(b(Date.parse('2026-12-24T15:15:00Z')+i*300000,100+(i%2?.15:-.12)+i*.005));
+ for(let i=0;i<12;i++)c.push(b(Date.parse('2026-12-28T14:30:00Z')+i*300000,100+(i%2?.2:-.15)+i*.02));
+ c.push(b(Date.parse('2026-12-28T15:30:00Z'),100.75,2500));
+ const row={symbol:'NVDA',time:t,price:100.75,bid:100.73,ask:100.77,spread:.0004,bars:c,quoteKind:'TEST'};
+ const r=step(newState(),feed([row,{...row,symbol:'VOO'}]),t);
+ for(const a of r.accounts){assert.equal(a.positions.length,1);assert.ok(a.positions[0].qty>1&&a.positions[0].qty<2);assert.ok(a.positions[0].cost<=125);assert.ok(a.cash>=375)}
+ const next=step(r,feed([{...row,time:t+10000},{...row,symbol:'VOO',time:t+10000}]),t+10000);
+ assert.ok(next.accounts.every(a=>a.positions.length===1&&a.entries['2026-12-28']===1));
+});
