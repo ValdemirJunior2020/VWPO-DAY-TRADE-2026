@@ -1,0 +1,136 @@
+"""Offline/credential-free research adapters. Input over stdin, JSON result on stdout.
+Never calls broker endpoints. No fallback to paid providers or synthetic prices.
+"""
+import os, sys, json, math
+from pathlib import Path
+from datetime import datetime, timezone
+from contextlib import redirect_stdout
+
+ROOT = Path(__file__).resolve().parent
+SYMBOLS = {"NVDA","AAPL","MSFT","GOOGL","META","AMZN","AMD","TSLA","VOO","SPY","QQQ"}
+def ts(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()
+def bar_frame(d):
+    import pandas as pd
+    bars = d["bars"]
+    if len(bars) < 30 or any(b["time"] + 300000 > d["asOf"] for b in bars):
+        raise ValueError("Insufficient completed historical bars")
+    frame = pd.DataFrame(bars)
+    frame.index = pd.to_datetime(frame["time"] + 300000, unit="ms", utc=True)
+    return frame[["open","high","low","close","volume"]]
+def kronos(d):
+    import pandas as pd
+    import torch
+    torch.set_num_threads(2)
+    sys.path.insert(0, str(ROOT / "vendor" / "Kronos"))
+    from model import Kronos, KronosTokenizer, KronosPredictor
+    model = Kronos.from_pretrained(str(ROOT / "models" / "Kronos-small"))
+    tokenizer = KronosTokenizer.from_pretrained(str(ROOT / "models" / "Kronos-Tokenizer-base"))
+    predictor = KronosPredictor(model, tokenizer, device="cpu", max_context=512)
+    frame = bar_frame(d)
+    x = pd.Series(frame.index - pd.Timedelta(minutes=5))
+    y = pd.Series(pd.to_datetime(d["horizon"], unit="ms", utc=True))
+    with torch.no_grad():
+        result = predictor.predict(frame.reset_index(drop=True), x, y, len(y), sample_count=3, verbose=False)
+    forecasts = [{"candleStart":ts(t),"close":float(v)} for t,v in zip(d["horizon"],result["close"])]
+    if not forecasts or not all(math.isfinite(f["close"]) and f["close"] > 0 for f in forecasts):
+        raise ValueError("Invalid forecasting output")
+    return {"status":"COMPLETE","detail":"Kronos-small CPU; experimental mean of three generated paths; no orders","feed":d["quoteKind"],"lastClose":float(frame.close.iloc[-1]),"forecasts":forecasts}
+def openbb(d):
+    from openbb import obb
+    # V4 explicitly pinned, only the keyless Yahoo provider. No implicit provider selection.
+    out = {}; failures=[]
+    for label, call in [
+        ("profile",lambda:obb.equity.profile(symbol=d["symbol"],provider="yfinance")),
+        ("news",lambda:obb.news.company(symbol=d["symbol"],provider="yfinance",limit=8))]:
+        try:
+            r=call()
+            if str(r.provider).lower()!="yfinance": raise ValueError("Unexpected provider")
+            records=[]
+            for row in (r.results or [])[:8]:
+                obj=row.model_dump(mode="json")
+                keys=("symbol","name","sector","industry","market_cap","title","date","published","url","source","author","description")
+                records.append({k:str(obj[k])[:700] for k in keys if obj.get(k) is not None})
+            out[label]=records
+        except Exception as e:
+            failures.append(label+": "+type(e).__name__)
+    count=sum(len(rows) for rows in out.values())
+    return {"status":("COMPLETE" if not failures and count else "PARTIAL" if count else "UNAVAILABLE"),"detail":"OpenBB V4 / Yahoo Finance; contextual only; provider latency and coverage vary", "provider":"yfinance","observedAt":ts(d["asOf"]),"data":out,"unavailable":failures}
+def tradingagents(d):
+    from tradingagents.default_config import DEFAULT_CONFIG
+    from tradingagents.graph.trading_graph import TradingAgentsGraph
+    import copy
+    cfg=copy.deepcopy(DEFAULT_CONFIG)
+    cache=ROOT.parent / "data" / "tradingagents"
+    cfg.update(llm_provider="ollama",backend_url="http://localhost:11434/v1",deep_think_llm="qwen3.5:9b",quick_think_llm="qwen3.5:9b",max_debate_rounds=1,max_risk_discuss_rounds=1,max_recur_limit=60,checkpoint_enabled=False,results_dir=str(cache/"logs"),data_cache_dir=str(cache/"cache"),memory_log_path=str(cache/"memory.md"),data_vendors={k:"yfinance" for k in cfg["data_vendors"]},tool_vendors={})
+    graph=TradingAgentsGraph(selected_analysts=["market","news","fundamentals"],debug=False,config=cfg)
+    state,decision=graph.propagate(d["symbol"],d["date"])
+    raw=state.get("investment_debate_state") or {}
+    risk=state.get("risk_debate_state") or {}
+    # Research narrative only: never use signal/decision as an instruction to trade.
+    return {"status":"COMPLETE","detail":"TradingAgents v0.2.4 · local qwen3.5:9b · Yahoo Finance · non-executable opinion","model":"qwen3.5:9b","researchDate":d["date"],"bull":str(raw.get("bull_history",""))[-2200:],"bear":str(raw.get("bear_history",""))[-2200:],"risk":str(risk.get("history",""))[-1800:],"assessment":str(decision)[:1200]}
+def nautilus(d):
+    import pandas as pd
+    from decimal import Decimal
+    from nautilus_trader.backtest.engine import BacktestEngine
+    from nautilus_trader.config import BacktestEngineConfig, LoggingConfig
+    from nautilus_trader.model.currencies import USD
+    from nautilus_trader.model.enums import AccountType, OmsType, OrderSide, TimeInForce
+    from nautilus_trader.model.identifiers import InstrumentId, Symbol, Venue
+    from nautilus_trader.model.instruments import Equity
+    from nautilus_trader.model.objects import Money, Price, Quantity
+    from nautilus_trader.model.data import Bar, BarType
+    from nautilus_trader.trading.strategy import Strategy
+    frame=bar_frame(d)
+    venue=Venue("PAPER")
+    instrument=Equity(instrument_id=InstrumentId(Symbol(d["symbol"]),venue),raw_symbol=Symbol(d["symbol"]),currency=USD,price_precision=2,price_increment=Price.from_str("0.01"),lot_size=Quantity.from_int(1),ts_event=0,ts_init=0,taker_fee=Decimal("0.001"))
+    kind=BarType.from_str(str(instrument.id)+"-5-MINUTE-LAST-EXTERNAL")
+    bars=[]
+    for stamp,row in frame.iterrows():
+        ns=int(stamp.value)
+        bars.append(Bar(kind,*(Price.from_str(f"{row[n]:.2f}") for n in ("open","high","low","close")),Quantity.from_int(max(0,int(row.volume))),ns,ns))
+    class Benchmark(Strategy):
+        def __init__(self):
+            super().__init__()
+            self.values=[]
+            self.desired=False
+            self.sent=False
+        def on_start(self):
+            self.subscribe_bars(kind)
+        def on_bar(self,bar):
+            # Use only the prior completed candles for signal; current close determines
+            # an independently modelled whole-share execution budget.
+            price=float(str(bar.close))
+            if len(self.values)>=21:
+                fast=sum(self.values[-9:])/9
+                slow=sum(self.values[-21:])/21
+                desired=fast>slow
+                flat=self.portfolio.is_flat(instrument.id)
+                if desired and flat and price<=125 and not self.sent:
+                    self.submit_order(self.order_factory.market(instrument_id=instrument.id,order_side=OrderSide.BUY,quantity=Quantity.from_int(1),time_in_force=TimeInForce.GTC))
+                    self.sent=True
+                elif not desired and not flat:
+                    self.close_all_positions(instrument.id)
+                    self.sent=False
+                elif not desired and flat:
+                    self.sent=False
+            self.values.append(price)
+    engine=BacktestEngine(config=BacktestEngineConfig(logging=LoggingConfig(log_level="ERROR")))
+    try:
+        engine.add_venue(venue=venue,oms_type=OmsType.NETTING,account_type=AccountType.CASH,base_currency=USD,starting_balances=[Money(500,USD)])
+        engine.add_instrument(instrument);engine.add_data(bars);engine.add_strategy(Benchmark());engine.run()
+        fills=engine.trader.generate_order_fills_report()
+        account=engine.trader.generate_account_report(venue)
+        positions=engine.trader.generate_positions_report()
+        def records(df):return json.loads(df.tail(20).reset_index().to_json(orient="records",date_format="iso",default_handler=str))
+        return {"status":"COMPLETE","detail":"Independent NautilusTrader 1.x MA(9/21) benchmark; whole shares only, not our fractional VWPO strategy; no trade is valid if insufficient capital","feed":d["quoteKind"],"bars":len(bars),"first":str(frame.index[0]),"last":str(frame.index[-1]),"fills":len(fills),"fillReport":records(fills),"accountReport":records(account),"positionReport":records(positions)}
+    finally: engine.dispose()
+def main():
+    job=sys.argv[1]; data=json.load(sys.stdin)
+    if data.get("symbol") not in SYMBOLS: raise ValueError("Unexpected symbol")
+    handlers={"kronos":kronos,"openbb":openbb,"tradingagents":tradingagents,"nautilus":nautilus}
+    with redirect_stdout(sys.stderr):
+        try:result=handlers[job](data)
+        except Exception as exc:result={"status":"UNAVAILABLE","detail":f"{type(exc).__name__}: local integration failed; no substitute data or paid fallback"}
+    print("ALPACA_FREE_RESULT="+json.dumps(result,default=str,allow_nan=False))
+if __name__=="__main__":main()
