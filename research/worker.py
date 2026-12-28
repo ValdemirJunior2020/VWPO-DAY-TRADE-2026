@@ -33,9 +33,9 @@ def kronos(d):
     with torch.no_grad():
         result = predictor.predict(frame.reset_index(drop=True), x, y, len(y), sample_count=3, verbose=False)
     forecasts = [{"candleStart":ts(t),"close":float(v)} for t,v in zip(d["horizon"],result["close"])]
-    if not forecasts or not all(math.isfinite(f["close"]) and f["close"] > 0 for f in forecasts):
+    if len(forecasts) != len(d["horizon"]) or not forecasts or not all(math.isfinite(f["close"]) and f["close"] > 0 for f in forecasts):
         raise ValueError("Invalid forecasting output")
-    return {"status":"COMPLETE","detail":"Kronos-small CPU; experimental mean of three generated paths; no orders","feed":d["quoteKind"],"lastClose":float(frame.close.iloc[-1]),"forecasts":forecasts}
+    return {"status":"COMPLETE","mode":d.get("mode","LIVE_FORECAST"),"detail":"Kronos-small CPU; experimental mean of three generated paths; no orders","feed":d["quoteKind"],"lastClose":float(frame.close.iloc[-1]),"forecasts":forecasts}
 def openbb(d):
     from openbb import obb
     # V4 explicitly pinned, only the keyless Yahoo provider. No implicit provider selection.
@@ -56,19 +56,86 @@ def openbb(d):
             failures.append(label+": "+type(e).__name__)
     count=sum(len(rows) for rows in out.values())
     return {"status":("COMPLETE" if not failures and count else "PARTIAL" if count else "UNAVAILABLE"),"detail":"OpenBB V4 / Yahoo Finance; contextual only; provider latency and coverage vary", "provider":"yfinance","observedAt":ts(d["asOf"]),"data":out,"unavailable":failures}
+LOCAL_MODEL = "qwen3.5:9b"
+LOCAL_OLLAMA = "http://127.0.0.1:11434"
+def local_ollama_client(provider, model, base_url=None, **kwargs):
+    # Upstream graph remains intact; replace only its LLM factory inside this
+    # isolated worker. No use of the OpenAI compatibility route or cloud models.
+    if provider != "ollama" or model != LOCAL_MODEL or base_url != LOCAL_OLLAMA:
+        raise ValueError("Unexpected inference provider")
+    from langchain_ollama import ChatOllama
+    class NativeClient:
+        def get_llm(self):
+            return ChatOllama(model=LOCAL_MODEL, base_url=LOCAL_OLLAMA,
+                reasoning=False, temperature=0, num_ctx=8192, num_predict=1536,
+                client_kwargs={"timeout":90.0, "follow_redirects":False, "trust_env":False})
+    return NativeClient()
+
+def free_yahoo_only(interface):
+    # Upstream router can fall back to Alpha Vantage on vendor rate-limit errors.
+    # Remove paid-provider entries entirely, inside this worker process only.
+    for method, vendors in interface.VENDOR_METHODS.items():
+        if "yfinance" not in vendors:
+            raise ValueError("Missing free vendor")
+        interface.VENDOR_METHODS[method] = {"yfinance":vendors["yfinance"]}
+
+def safe_diagnostic(exc, stage):
+    # Only fixed diagnostic labels: do not export provider bodies, endpoint URLs,
+    # request headers, tokens, tool output or stack traces.
+    kind = type(exc).__name__
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,80}",kind):
+        kind = "LocalError"
+    status = getattr(exc,"status_code",None)
+    message = str(exc).lower()
+    if "context length" in message or "context window" in message or "too many tokens" in message:
+        reason = "context limit"
+    elif "tool" in message and ("invalid" in message or "schema" in message or "support" in message):
+        reason = "tool-call compatibility"
+    elif "schema" in message or "validation" in message:
+        reason = "structured output validation"
+    elif "timeout" in message or "timed out" in message:
+        reason = "local request timeout"
+    elif "connection" in message or "connect" in message:
+        reason = "connection issue"
+    elif "model" in message and ("not found" in message or "not exist" in message):
+        reason = "local model unavailable"
+    else:
+        reason = "unclassified local error"
+    result = {"stage":stage,"type":kind,"category":reason}
+    if isinstance(status,int) and 100<=status<=599:
+        result["httpStatus"]=status
+    return result
+
 def tradingagents(d):
-    from tradingagents.default_config import DEFAULT_CONFIG
-    from tradingagents.graph.trading_graph import TradingAgentsGraph
-    import copy
-    cfg=copy.deepcopy(DEFAULT_CONFIG)
-    cache=ROOT.parent / "data" / "tradingagents"
-    cfg.update(llm_provider="ollama",backend_url="http://localhost:11434/v1",deep_think_llm="qwen3.5:9b",quick_think_llm="qwen3.5:9b",max_debate_rounds=1,max_risk_discuss_rounds=1,max_recur_limit=60,checkpoint_enabled=False,results_dir=str(cache/"logs"),data_cache_dir=str(cache/"cache"),memory_log_path=str(cache/"memory.md"),data_vendors={k:"yfinance" for k in cfg["data_vendors"]},tool_vendors={})
-    graph=TradingAgentsGraph(selected_analysts=["market","news","fundamentals"],debug=False,config=cfg)
-    state,decision=graph.propagate(d["symbol"].replace(".","-"),d["date"])
+    stage="native adapter import"
+    try:
+        from tradingagents.default_config import DEFAULT_CONFIG
+        from tradingagents.graph import trading_graph
+        from tradingagents.dataflows import interface
+        import copy
+        from langchain_ollama import ChatOllama
+        stage="Yahoo-only configuration"
+        free_yahoo_only(interface)
+        cfg=copy.deepcopy(DEFAULT_CONFIG)
+        cache=ROOT.parent / "data" / "tradingagents"
+        cfg.update(llm_provider="ollama",backend_url=LOCAL_OLLAMA,deep_think_llm=LOCAL_MODEL,quick_think_llm=LOCAL_MODEL,max_debate_rounds=1,max_risk_discuss_rounds=1,max_recur_limit=60,checkpoint_enabled=False,results_dir=str(cache/"logs"),data_cache_dir=str(cache/"cache"),memory_log_path=str(cache/"memory.md"),data_vendors={k:"yfinance" for k in cfg["data_vendors"]},tool_vendors={})
+        stage="native graph setup"
+        original=trading_graph.create_llm_client
+        trading_graph.create_llm_client=local_ollama_client
+        try:
+            graph=trading_graph.TradingAgentsGraph(selected_analysts=["market","news","fundamentals"],debug=False,config=cfg)
+            stage="native graph execution"
+            state,decision=graph.propagate(d["symbol"].replace(".","-"),d["date"])
+        finally:
+            trading_graph.create_llm_client=original
+    except Exception as exc:
+        diag=safe_diagnostic(exc,stage)
+        return {"status":"UNAVAILABLE","model":LOCAL_MODEL,"adapter":"native-ollama","diagnostic":diag,"detail":f"TradingAgents native Ollama: {diag['type']} ({diag['category']}) during {stage}; no paid fallback"}
     raw=state.get("investment_debate_state") or {}
     risk=state.get("risk_debate_state") or {}
     # Research narrative only: never use signal/decision as an instruction to trade.
-    return {"status":"COMPLETE","detail":"TradingAgents v0.2.4 · local qwen3.5:9b · Yahoo Finance · non-executable opinion","model":"qwen3.5:9b","researchDate":d["date"],"bull":str(raw.get("bull_history",""))[-2200:],"bear":str(raw.get("bear_history",""))[-2200:],"risk":str(risk.get("history",""))[-1800:],"assessment":str(decision)[:1200]}
+    complete=all(str(x or "").strip() for x in (state.get("market_report"),state.get("news_report"),state.get("fundamentals_report"),raw.get("bull_history"),raw.get("bear_history"),risk.get("history"),state.get("final_trade_decision"),decision))
+    return {"status":"COMPLETE" if complete else "PARTIAL","detail":"TradingAgents v0.2.4 · native local qwen3.5:9b · Yahoo Finance · non-executable opinion" + ("" if complete else " · missing graph output"),"model":LOCAL_MODEL,"adapter":"native-ollama","researchDate":d["date"],"bull":str(raw.get("bull_history",""))[-2200:],"bear":str(raw.get("bear_history",""))[-2200:],"risk":str(risk.get("history",""))[-1800:],"assessment":str(decision)[:1200]}
 def nautilus(d):
     import pandas as pd
     from decimal import Decimal
