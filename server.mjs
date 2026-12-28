@@ -5,6 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {snapshot} from './market-data.mjs';
 import {session} from './calendar.mjs';
 import {newState,step,publicState} from './engine.mjs';
+import {createFreeResearch} from './free-research.mjs';
 const root=fileURLToPath(new URL('.',import.meta.url)),dist=join(root,'dist');
 const port=Number(process.env.VWPO_PORT||8796);
 if(!Number.isInteger(port)||port<1024||port>65535)throw Error('Invalid VWPO_PORT');
@@ -24,6 +25,9 @@ try{state=JSON.parse(await readFile(file,'utf8'));if(state.version!==1||state.ac
 catch(e){if(e.code!=='ENOENT'){await unlink(lock);throw Error('Research state cannot be read; preserve it and investigate')}state=newState()}
 const save=async s=>{const tmp=file+'.tmp';await writeFile(tmp,JSON.stringify(s,null,2),{mode:0o600});await rename(tmp,file)};
 await save(state);
+const freeResearch=createFreeResearch(root);
+await freeResearch.init().catch(()=>{});
+const exportedState=()=>({...publicState(state),freeResearch:freeResearch.report()});
 let serial=Promise.resolve(),busy=false,shutting=false;
 function transaction(fn){const p=serial.then(fn);serial=p.catch(()=>{});return p}
 async function baseline(){
@@ -46,8 +50,8 @@ async function aiCommentary(s){
  if(process.env.VWPO_OLLAMA!=='1'||s.feed.status!=='CONNECTED')return null;
  const rows=s.watchlist.filter(x=>x.qualified).slice(0,3).map(({symbol,strategy,score,reason})=>({symbol,strategy,score,reason}));
  if(!rows.length)return null;
- const model=process.env.VWPO_OLLAMA_MODEL||'qwen3:4b';
- try{const r=await fetch('http://127.0.0.1:11434/api/generate',{method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(20000),body:JSON.stringify({model,stream:false,keep_alive:0,options:{temperature:0,num_predict:120},prompt:'Summarize only supplied research evidence; no recommendations, new facts, prices or orders. Unverified interpretation: '+JSON.stringify(rows)})});if(!r.ok)return null;const v=await r.json();return {model,text:String(v.response||'').slice(0,1200),at:new Date().toISOString()}}catch{return null}
+ const model=process.env.VWPO_OLLAMA_MODEL||'qwen3.5:9b';
+ try{const r=await fetch('http://127.0.0.1:11434/api/generate',{method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(20000),body:JSON.stringify({model,stream:false,think:false,options:{num_ctx:8192,temperature:0,num_predict:120},prompt:'Summarize only supplied research evidence; no recommendations, new facts, prices or orders. Unverified interpretation: '+JSON.stringify(rows)})});if(!r.ok)return null;const v=await r.json();return {model,text:String(v.response||'').slice(0,1200),at:new Date().toISOString()}}catch{return null}
 }
 let aiAt=0;
 async function tick(){
@@ -55,6 +59,7 @@ async function tick(){
  try{
   const now=Date.now(),ss=session(now),feed=ss.open?await snapshot(now):{source:process.env.VWPO_DATA_SOURCE==='alpaca'?'Alpaca paper':'Lion monitor',kind:'READ_ONLY',status:'CLOSED',reason:ss.verified?'Regular market closed · monitoring resumes automatically':'Calendar unverified',rows:[]};
   const [base,evidence]=await Promise.all([baseline(),lionEvidence()]);await transaction(async()=>{const next=step(state,feed,Date.now());next.baseline=base??state.baseline;next.externalEvidence=evidence??state.externalEvidence??null;const item=next.research.agents.find(a=>a.name==='Fundamental & news');if(item&&evidence){item.status=evidence.sources.length?'DATED EVIDENCE':'NO DATA';item.detail=evidence.ticker+' · '+evidence.sources.length+' source records, context only'}await save(next);state=next});
+  void freeResearch.tick(state);
   if(Date.now()-aiAt>1800000){aiAt=Date.now();const note=await aiCommentary(state);if(note)await transaction(async()=>{const next={...state,commentary:note};await save(next);state=next})}
  }catch{await transaction(async()=>{state={...state,paused:true,feed:{status:'PAUSED',reason:'Persistence or engine error; investigate before resuming'}};await save(state).catch(()=>{})})}finally{busy=false}
 }
@@ -66,8 +71,8 @@ const server=http.createServer(async(req,res)=>{
   if(!['127.0.0.1:'+port,'localhost:'+port].includes(req.headers.host))return send(res,403,{error:'Loopback host required'});
   const url=new URL(req.url,'http://127.0.0.1:'+port);
   if(req.method==='GET'&&url.pathname==='/api/health')return send(res,200,{service:'vwpo-research-lab',mode:'SIMULATED_ONLY',status:state.feed.status,paused:state.paused});
-  if(req.method==='GET'&&url.pathname==='/api/state')return send(res,200,publicState(state));
-  if(req.method==='GET'&&url.pathname==='/api/export'){res.writeHead(200,{'Content-Type':'application/json','Content-Disposition':'attachment; filename="vwpo-research-report.json"','Cache-Control':'no-store'});return res.end(JSON.stringify(publicState(state),null,2))}
+  if(req.method==='GET'&&url.pathname==='/api/state')return send(res,200,exportedState());
+  if(req.method==='GET'&&url.pathname==='/api/export'){res.writeHead(200,{'Content-Type':'application/json','Content-Disposition':'attachment; filename="vwpo-research-report.json"','Cache-Control':'no-store'});return res.end(JSON.stringify(exportedState(),null,2))}
   if(req.method==='POST'&&url.pathname==='/api/control'){
    if(!origin.has(req.headers.origin)||req.headers['content-type']!=='application/json')return send(res,403,{error:'Local origin only'});
    let body='';for await(const chunk of req){body+=chunk;if(body.length>512)return send(res,413,{error:'Too large'})}
@@ -81,7 +86,7 @@ const server=http.createServer(async(req,res)=>{
  }catch(e){return send(res,e.code==='ENOENT'?404:500,{error:e.code==='ENOENT'?'Dashboard not built: npm run build':'Research request failed'})}
 });
 server.on('error',async()=>{await unlink(lock).catch(()=>{});console.error('Research port unavailable; Lion untouched.');process.exit(1)});
-server.listen(port,'127.0.0.1',()=>{console.log('VWPO Research Lab: http://127.0.0.1:'+port+' · SIMULATED ONLY');void tick()});
+server.listen(port,'127.0.0.1',()=>{console.log('Alpaca Research: http://127.0.0.1:'+port+' · SIMULATED ONLY');void tick()});
 const timer=setInterval(tick,60000);
-async function stop(){if(shutting)return;shutting=true;clearInterval(timer);server.close();await serial;await unlink(lock).catch(()=>{});process.exit(0)}
+async function stop(){if(shutting)return;shutting=true;clearInterval(timer);server.close();freeResearch.stop();await serial;await unlink(lock).catch(()=>{});process.exit(0)}
 process.on('SIGINT',stop);process.on('SIGTERM',stop);
