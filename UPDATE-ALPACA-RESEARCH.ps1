@@ -12,20 +12,16 @@ try {
     if($LASTEXITCODE -ne 0){throw 'Dependency installation failed; existing project unchanged.'}
     & npm.cmd test
     if($LASTEXITCODE -ne 0){throw 'Tests failed; existing project unchanged.'}
+    if(!$SkipPython){
+        & py -3.12 tests/research_worker_test.py
+        if($LASTEXITCODE -ne 0){throw 'Research adapter tests failed; existing project unchanged.'}
+    }
     & npm.cmd run build
     if($LASTEXITCODE -ne 0){throw 'Build failed; existing project unchanged.'}
 } finally { Pop-Location }
-# Optional environments can be installed while the original app remains running.
-New-Item -ItemType Directory -Force (Join-Path $Target 'research') | Out-Null
-foreach($f in @('SETUP-FREE-RESEARCH.ps1','research\worker.py','research\download_kronos.py')){
-  Copy-Item -LiteralPath (Join-Path $source $f) -Destination (Join-Path $Target $f) -Force
-}
-if(!$SkipPython){
-  try { & (Join-Path $Target 'SETUP-FREE-RESEARCH.ps1') } catch { Write-Warning "Optional setup incomplete: $($_.Exception.Message)" }
-}
 $backup=Join-Path (Split-Path $Target -Parent) ("ALPACA-UPDATE-BACKUP-"+(Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Force $backup | Out-Null
-$files=@('server.mjs','free-research.mjs','market-universe.mjs','index.html','src\main.tsx','src\style.css','tests\free-research.test.mjs','tests\market-universe.test.mjs','.gitignore','README.md')
+$files=@('SETUP-FREE-RESEARCH.ps1','research\worker.py','research\download_kronos.py','server.mjs','free-research.mjs','market-universe.mjs','index.html','src\main.tsx','src\style.css','tests\free-research.test.mjs','tests\research_worker_test.py','tests\market-universe.test.mjs','.gitignore','README.md')
 foreach($f in $files){
   $old=Join-Path $Target $f
   if(Test-Path $old){$dest=Join-Path $backup $f;New-Item -ItemType Directory -Force (Split-Path $dest -Parent)|Out-Null;Copy-Item -LiteralPath $old -Destination $dest -Force}
@@ -56,6 +52,9 @@ try{
   foreach($f in $files){if(Test-Path (Join-Path $backup $f)){Copy-Item -LiteralPath (Join-Path $backup $f) -Destination (Join-Path $Target $f) -Force}}
   if(Test-Path "$backup\dist"){Copy-Item -Path "$backup\dist\*" -Destination "$Target\dist" -Recurse -Force}
   throw
+}
+if(!$SkipPython){
+  try { & (Join-Path $Target 'SETUP-FREE-RESEARCH.ps1') } catch { Write-Warning "Optional setup incomplete: $($_.Exception.Message)" }
 }
 Start-Process -FilePath (Join-Path $Target 'START-VWPO.bat') -WorkingDirectory $Target
 Write-Host "Alpaca Research update applied; backups: $backup"
