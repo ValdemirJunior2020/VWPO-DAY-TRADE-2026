@@ -1,13 +1,13 @@
 """Offline/credential-free research adapters. Input over stdin, JSON result on stdout.
 Never calls broker endpoints. No fallback to paid providers or synthetic prices.
 """
-import os, sys, json, math
+import os, sys, json, math, re
 from pathlib import Path
 from datetime import datetime, timezone
 from contextlib import redirect_stdout
 
 ROOT = Path(__file__).resolve().parent
-SYMBOLS = {"NVDA","AAPL","MSFT","GOOGL","META","AMZN","AMD","TSLA","VOO","SPY","QQQ"}
+SYMBOL_PATTERN = re.compile(r"^[A-Z][A-Z0-9.-]{0,11}$")
 def ts(ms):
     return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()
 def bar_frame(d):
@@ -41,8 +41,8 @@ def openbb(d):
     # V4 explicitly pinned, only the keyless Yahoo provider. No implicit provider selection.
     out = {}; failures=[]
     for label, call in [
-        ("profile",lambda:obb.equity.profile(symbol=d["symbol"],provider="yfinance")),
-        ("news",lambda:obb.news.company(symbol=d["symbol"],provider="yfinance",limit=8))]:
+        ("profile",lambda:obb.equity.profile(symbol=d["symbol"].replace(".","-"),provider="yfinance")),
+        ("news",lambda:obb.news.company(symbol=d["symbol"].replace(".","-"),provider="yfinance",limit=8))]:
         try:
             r=call()
             if str(r.provider).lower()!="yfinance": raise ValueError("Unexpected provider")
@@ -64,7 +64,7 @@ def tradingagents(d):
     cache=ROOT.parent / "data" / "tradingagents"
     cfg.update(llm_provider="ollama",backend_url="http://localhost:11434/v1",deep_think_llm="qwen3.5:9b",quick_think_llm="qwen3.5:9b",max_debate_rounds=1,max_risk_discuss_rounds=1,max_recur_limit=60,checkpoint_enabled=False,results_dir=str(cache/"logs"),data_cache_dir=str(cache/"cache"),memory_log_path=str(cache/"memory.md"),data_vendors={k:"yfinance" for k in cfg["data_vendors"]},tool_vendors={})
     graph=TradingAgentsGraph(selected_analysts=["market","news","fundamentals"],debug=False,config=cfg)
-    state,decision=graph.propagate(d["symbol"],d["date"])
+    state,decision=graph.propagate(d["symbol"].replace(".","-"),d["date"])
     raw=state.get("investment_debate_state") or {}
     risk=state.get("risk_debate_state") or {}
     # Research narrative only: never use signal/decision as an instruction to trade.
@@ -127,7 +127,7 @@ def nautilus(d):
     finally: engine.dispose()
 def main():
     job=sys.argv[1]; data=json.load(sys.stdin)
-    if data.get("symbol") not in SYMBOLS: raise ValueError("Unexpected symbol")
+    if not isinstance(data.get("symbol"),str) or not SYMBOL_PATTERN.fullmatch(data["symbol"]) or ".." in data["symbol"]: raise ValueError("Unexpected symbol")
     handlers={"kronos":kronos,"openbb":openbb,"tradingagents":tradingagents,"nautilus":nautilus}
     with redirect_stdout(sys.stderr):
         try:result=handlers[job](data)
