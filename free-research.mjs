@@ -3,49 +3,50 @@ import {readFile,writeFile,rename,mkdir,access} from 'node:fs/promises';
 import {join} from 'node:path';
 import {SYMBOLS,validateBars,FIVE} from './market-data.mjs';
 import {session} from './calendar.mjs';
+import {validSymbol} from './market-universe.mjs';
 
 export const MODULES = Object.freeze([
- {key:'kronos',name:'Kronos',interval:30*60000,timeout:180000},
- {key:'openbb',name:'OpenBB',interval:60*60000,timeout:120000},
- {key:'tradingagents',name:'TradingAgents',interval:24*3600000,timeout:900000},
- {key:'nautilus',name:'NautilusTrader',interval:24*3600000,timeout:180000}
+ {key:'kronos',name:'Kronos',interval:5*60000,timeout:180000},
+ {key:'openbb',name:'OpenBB',interval:15*60000,timeout:120000},
+ {key:'tradingagents',name:'TradingAgents',interval:30*60000,timeout:900000},
+ {key:'nautilus',name:'NautilusTrader',interval:10*60000,timeout:180000}
 ]);
 export function isolatedEnv(env=process.env){
  // Do not pass any account/API tokens, arbitrary provider URLs or proxy credentials.
  const allow=['PATH','Path','SYSTEMROOT','SystemRoot','WINDIR','TEMP','TMP','HOME','USERPROFILE','APPDATA','LOCALAPPDATA','PROGRAMDATA','COMSPEC','ComSpec','PATHEXT','LANG'];
  return {...Object.fromEntries(allow.filter(k=>env[k]!=null).map(k=>[k,env[k]])),PYTHONUTF8:'1',PYTHONUNBUFFERED:'1',HF_HUB_DISABLE_TELEMETRY:'1',HF_HUB_OFFLINE:'1',TRANSFORMERS_OFFLINE:'1',LANGCHAIN_TRACING_V2:'false',LANGSMITH_TRACING:'false',OTEL_SDK_DISABLED:'true',OMP_NUM_THREADS:'2',MKL_NUM_THREADS:'2',NO_PROXY:'127.0.0.1,localhost',OLLAMA_HOST:'http://127.0.0.1:11434'};
 }
-export function inputFor(key,s,now){
- const charts=Object.entries(s.charts||{}).filter(([symbol])=>SYMBOLS.includes(symbol)).map(([symbol,c])=>({symbol,bars:validateBars(c.bars,now),quoteKind:c.quoteKind})).filter(c=>c.bars.length>=30);
- // Only genuine completed Alpaca bars; do not silently substitute fabricated data.
- const eligible=charts.filter(c=>/^ALPACA_(IEX|SIP)$/.test(c.quoteKind||''));
- const ranked=[...eligible].sort((a,b)=>Number(!!s.watchlist?.find(x=>x.symbol===b.symbol&&x.qualified))-Number(!!s.watchlist?.find(x=>x.symbol===a.symbol&&x.qualified))||b.bars.at(-1).time-a.bars.at(-1).time);
- const c=ranked[0];
- if(key==='openbb'){const idx=Math.floor(now/3600000)%SYMBOLS.length;return {symbol:SYMBOLS[idx],asOf:now};}
- if(key==='tradingagents'){
-   // Only run the expensive independent local committee outside regular hours.
-   if(session(now).open||!c)return null;
-   return {symbol:c.symbol,asOf:now,date:session(c.bars.at(-1).time).date};
+// Three priority rounds then one broad-market round. Least-recently attempted first.
+export function chooseResearchCandidate(candidates,priority,coverage={},round=0,rankOrder=priority){
+ const preferred=new Set(priority),p=candidates.filter(c=>preferred.has(c.symbol)),b=candidates.filter(c=>!preferred.has(c.symbol));
+ const pool=(round%4===3&&b.length)?b:(p.length?p:b);
+ const index=new Map(rankOrder.map((symbol,i)=>[symbol,i]));
+ return pool.slice().sort((x,y)=>(coverage[x.symbol]?.lastAttempt||0)-(coverage[y.symbol]?.lastAttempt||0)||(index.get(x.symbol)??1e9)-(index.get(y.symbol)??1e9)||x.symbol.localeCompare(y.symbol))[0];
+}
+export function inputFor(key,s,now,coverage={},round=0){
+ const allowed=new Set([...(s.researchUniverse?.symbols??[]),...SYMBOLS].filter(validSymbol)),priority=[...new Set([...SYMBOLS,...(s.researchUniverse?.priority??[])])],rankOrder=[...new Set([...priority,...(s.researchUniverse?.symbols??[])])];
+ if(key==='openbb'){
+   const selected=chooseResearchCandidate([...allowed].map(symbol=>({symbol})),priority,coverage,round,rankOrder);
+   return selected?{symbol:selected.symbol,asOf:now}:null;
  }
- if(!c)return null;
- if(key==='kronos'){
-   if(!session(now).open||now-c.bars.at(-1).time>2*FIVE)return null;
-   const end=c.bars.at(-1).time+FIVE;
-   if(now-end>=FIVE)return null;
-   const horizon=Array.from({length:6},(_,i)=>end+i*FIVE).filter(t=>session(t).open&&session(t).date===session(now).date);
-   if(!horizon.length)return null;
-   return {...c,bars:c.bars.slice(-128),horizon,asOf:now};
- }
- if(key==='nautilus'){
-   if(session(now).open)return null;
-   return {...c,asOf:now};
- }
- return null;
+ const charts=Object.entries(s.charts||{}).filter(([symbol])=>allowed.has(symbol)).map(([symbol,c])=>({symbol,bars:validateBars(c.bars,now),quoteKind:c.quoteKind})).filter(c=>c.bars.length>=30&&now-c.bars.at(-1).time<=8*86400000&&/^ALPACA_(IEX|SIP)$/.test(c.quoteKind||''));
+ const candidates=charts.flatMap(c=>{
+   if(key==='tradingagents')return session(now).open?[]:[{symbol:c.symbol,asOf:now,date:session(c.bars.at(-1).time).date}];
+   if(key==='nautilus')return session(now).open?[]:[{...c,asOf:now}];
+   if(key==='kronos'){
+     const end=c.bars.at(-1).time+FIVE;
+     if(!session(now).open||now-end>=FIVE)return [];
+     const horizon=Array.from({length:6},(_,i)=>end+i*FIVE).filter(t=>session(t).open&&session(t).date===session(now).date);
+     return horizon.length?[{...c,bars:c.bars.slice(-128),horizon,asOf:now}]:[];
+   }
+   return [];
+ });
+ return chooseResearchCandidate(candidates,priority,coverage,round,rankOrder)??null;
 }
 const cleanError=e=>String(e?.message||'Unavailable').slice(0,160);
 export function createFreeResearch(root,{clock=Date.now,runner}={}){
  const dir=join(root,'data'),file=join(dir,'free-research.json');
- let report={mode:'FREE PROVIDERS ONLY · SHADOW RESEARCH · NO ORDER ACCESS',modules:{},history:[]},busy=false,closed=false,child=null,ready=false;
+ let report={mode:'FREE PROVIDERS ONLY · SHADOW RESEARCH · NO ORDER ACCESS',modules:{},history:[],coverage:{}},busy=false,closed=false,child=null,ready=false;
  const run=runner??((m,input)=>new Promise((resolve,reject)=>{
    const python=join(root,'research','.venv-'+m.key,...(process.platform==='win32'?['Scripts','python.exe']:['bin','python']));
    let out='',settled=false;
@@ -62,7 +63,7 @@ export function createFreeResearch(root,{clock=Date.now,runner}={}){
    p.stdin.end(JSON.stringify(input));
  }));
  async function init(){
-   await mkdir(dir,{recursive:true});try{const x=JSON.parse(await readFile(file,'utf8'));if(x.modules&&Array.isArray(x.history))report={...report,modules:x.modules,history:x.history.slice(-150)}}catch{}
+   await mkdir(dir,{recursive:true});try{const x=JSON.parse(await readFile(file,'utf8'));if(x.modules&&Array.isArray(x.history))report={...report,modules:x.modules,history:x.history.slice(-500),coverage:x.coverage??{}}}catch{}
    for(const m of MODULES){
      let installed=false;try{await access(join(root,'research','.venv-'+m.key,'.ready'));installed=true}catch{}
      report.modules[m.key]={...report.modules[m.key],name:m.name,installed,status:installed?'WAITING':'NOT INSTALLED'};
@@ -88,10 +89,14 @@ export function createFreeResearch(root,{clock=Date.now,runner}={}){
        }
      }
      if(scored)await persist();
-     for(const m of MODULES){
+     for(const m of [...MODULES].sort((a,b)=>(report.modules[a.key]?.lastAttempt||0)-(report.modules[b.key]?.lastAttempt||0))){
        const row=report.modules[m.key];
        if(!row?.installed||now-(row.lastAttempt||0)<m.interval)continue;
-       const input=inputFor(m.key,s,now);if(!input)continue;
+       const coverage=report.coverage[m.key]??(report.coverage[m.key]={});
+       const round=Object.values(coverage).reduce((n,c)=>n+(c.attempts||0),0);
+       const input=inputFor(m.key,s,now,coverage,round);if(!input)continue;
+       const previous=coverage[input.symbol]??{attempts:0,completed:0};
+       coverage[input.symbol]={...previous,lastAttempt:now,attempts:previous.attempts+1,lastStatus:'RUNNING'};
        report.modules[m.key]={...row,status:'RUNNING',lastAttempt:now,symbol:input.symbol};
        await persist();
        let result;
@@ -99,9 +104,10 @@ export function createFreeResearch(root,{clock=Date.now,runner}={}){
        if(closed)return;
        const entry={...result,at:new Date(clock()).toISOString(),symbol:input.symbol,module:m.key};
        report.modules[m.key]={...report.modules[m.key],status:result.status,lastResult:entry};
-       report.history.push(entry);report.history=report.history.slice(-150);await persist();break;
+       coverage[input.symbol]={...coverage[input.symbol],lastStatus:result.status,completed:previous.completed+(result.status==='COMPLETE'?1:0),lastCompleted:result.status==='COMPLETE'?entry.at:previous.lastCompleted??null};
+       report.history.push(entry);report.history=report.history.slice(-500);await persist();break;
      }
    }catch{ /* optional diagnostics never pause the paper engine */ }finally{busy=false;}
  }
- return {init,tick,report:()=>structuredClone(report),stop:()=>{closed=true;child?.kill()}};
+ return {init,tick,report:(full=false)=>{const coverageSummary=Object.fromEntries(Object.entries(report.coverage).map(([k,v])=>[k,{attempted:Object.keys(v).length,completed:Object.values(v).filter(x=>x.completed>0).length,rounds:Object.values(v).reduce((n,x)=>n+x.attempts,0)}]));return structuredClone(full?{...report,coverageSummary}:{mode:report.mode,modules:report.modules,history:report.history.slice(-25),coverageSummary})},stop:()=>{closed=true;child?.kill()}};
 }
