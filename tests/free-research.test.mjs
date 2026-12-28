@@ -72,3 +72,18 @@ test('holdout actuals stay out of the worker input and scored results persist wi
  await r2.init();await r2.tick(closedState);assert.equal(n,1);
  }finally{await rm(root,{recursive:true,force:true})}
 });
+
+test('bounded-agent migration retries once outside session without resetting old research or portfolios',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'alpaca-bounded-'));let calls=0;
+ try{
+ const dir=join(root,'research','.venv-tradingagents');await mkdir(dir,{recursive:true});await writeFile(join(dir,'.ready'),'installed');
+ await mkdir(join(root,'data'),{recursive:true});
+ await writeFile(join(root,'data','free-research.json'),JSON.stringify({modules:{tradingagents:{adapterRevision:'native-ollama-v1',lastAttempt:closedTime-1000}},history:[{module:'tradingagents',status:'UNAVAILABLE'}],coverage:{tradingagents:{NVDA:{attempts:4,completed:0,lastAttempt:closedTime-1000}}}}));
+ const options={clock:()=>closedTime,runner:async(m,input)=>{calls++;assert.equal(m.key,'tradingagents');return {status:'COMPLETE',adapterRevision:'native-ollama-v2-bounded'}}};
+ const r=createFreeResearch(root,options);await r.init();await r.tick(closedState);
+ assert.equal(calls,1);assert.equal(r.report().history.length,2);assert.equal(r.report().coverageSummary.tradingagents.rounds,5);
+ assert.equal(r.report().modules.tradingagents.adapterRevision,'native-ollama-v2-bounded');
+ const again=createFreeResearch(root,options);await again.init();await again.tick(closedState);
+ assert.equal(calls,1);
+ }finally{await rm(root,{recursive:true,force:true})}
+});
