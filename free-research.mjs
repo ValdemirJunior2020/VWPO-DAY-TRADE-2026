@@ -98,8 +98,8 @@ export function createFreeResearch(root,{clock=Date.now,runner}={}){
      let installed=false;try{await access(join(root,'research','.venv-'+m.key,'.ready'));installed=true}catch{}
      report.modules[m.key]={...report.modules[m.key],name:m.name,installed,status:installed?'WAITING':'NOT INSTALLED'};
      // One immediate retry after the native-adapter migration; keep history and coverage.
-     if(m.key==='tradingagents'&&installed&&report.modules[m.key].adapterRevision!=='native-ollama-v1'){
-       report.modules[m.key].adapterRevision='native-ollama-v1';
+     if(m.key==='tradingagents'&&installed&&report.modules[m.key].adapterRevision!=='native-ollama-v2-bounded'){
+       report.modules[m.key].adapterRevision='native-ollama-v2-bounded';
        report.modules[m.key].lastAttempt=0;
      }
    }
@@ -150,3 +150,4 @@ export function createFreeResearch(root,{clock=Date.now,runner}={}){
  }
  return {init,tick,report:(full=false)=>{const coverageSummary=Object.fromEntries(Object.entries(report.coverage).map(([k,v])=>[k,{attempted:Object.keys(v).length,completed:Object.values(v).filter(x=>x.completed>0).length,rounds:Object.values(v).reduce((n,x)=>n+x.attempts,0)}]));return structuredClone(full?{...report,coverageSummary}:{mode:report.mode,modules:report.modules,history:report.history.slice(-25),coverageSummary})},stop:()=>{closed=true;child?.kill()}};
 }
+
