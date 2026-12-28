@@ -42,14 +42,25 @@ class ResearchWorkerTest(TestCase):
         self.assertNotIn("secret.invalid",str(diag))
 
     def test_full_graph_called_with_native_factory_and_only_complete_if_all_reports(self):
-        packages={n:ModuleType(n) for n in ("tradingagents","tradingagents.default_config","tradingagents.graph","tradingagents.graph.trading_graph","tradingagents.dataflows","tradingagents.dataflows.interface","langchain_ollama")}
+        packages={n:ModuleType(n) for n in ("tradingagents","tradingagents.default_config","tradingagents.graph","tradingagents.graph.trading_graph","tradingagents.graph.setup","langchain_core","langchain_core.messages","tradingagents.dataflows","tradingagents.dataflows.interface","langchain_ollama")}
         graph=packages["tradingagents.graph.trading_graph"]
         graph.create_llm_client=object()
         original=graph.create_llm_client
         packages["tradingagents.graph"].trading_graph=graph
+        setup=packages["tradingagents.graph.setup"]
+        packages["tradingagents.graph"].setup=setup
+        originals={role:object() for role in worker.ANALYSTS}
+        for role,original_factory in originals.items():
+            setattr(setup,"create_"+role+"_analyst",original_factory)
+        packages["langchain_core.messages"].AIMessage=lambda content:SimpleNamespace(content=content,tool_calls=[])
         interface=packages["tradingagents.dataflows.interface"]
         packages["tradingagents.dataflows"].interface=interface
         interface.VENDOR_METHODS={"news":{"yfinance":object(),"alpha_vantage":object()}}
+        requests=[]
+        def route_to_vendor(method,*args):
+            requests.append((method,args))
+            return "Verified source report with dated data"
+        interface.route_to_vendor=route_to_vendor
         packages["tradingagents.default_config"].DEFAULT_CONFIG={"data_vendors":{"news":"alpha_vantage"}}
         packages["langchain_ollama"].ChatOllama=object
         test=self
@@ -61,13 +72,26 @@ class ResearchWorkerTest(TestCase):
                 test.assertEqual(selected_analysts,["market","news","fundamentals"])
             def propagate(self,symbol,date):
                 test.assertEqual(symbol,"BRK-B")
-                return {"market_report":"market","news_report":"news","fundamentals_report":"fundamentals","investment_debate_state":{"bull_history":"bull","bear_history":"bear"},"risk_debate_state":{"history":"risk"},"final_trade_decision":"assessment"},"Hold"
+                state={"company_of_interest":symbol,"trade_date":date}
+                model=SimpleNamespace(invoke=lambda prompt:SimpleNamespace(content="Dated analysis",tool_calls=[]))
+                for role in worker.ANALYSTS:
+                    result=getattr(setup,"create_"+role+"_analyst")(model)(state)
+                    test.assertEqual(result["messages"][0].tool_calls,[])
+                    state.update(result)
+                return {**state,"investment_debate_state":{"bull_history":"bull","bear_history":"bear"},"risk_debate_state":{"history":"risk"},"final_trade_decision":"assessment"},"Hold"
         graph.TradingAgentsGraph=FakeGraph
         with patch.dict(sys.modules,packages):
             result=worker.tradingagents({"symbol":"BRK.B","date":"2026-12-24"})
             self.assertEqual(result["status"],"COMPLETE")
             self.assertEqual(result["adapter"],"native-ollama")
+            self.assertEqual(result["adapterRevision"],worker.ADAPTER_REVISION)
+            self.assertEqual(len(requests),7)
+            self.assertEqual(set(result["analystCoverage"]),set(worker.ANALYSTS))
+            for role in worker.ANALYSTS:
+                self.assertIs(getattr(setup,"create_"+role+"_analyst"),originals[role])
             self.assertIs(graph.create_llm_client,original)
+            interface.route_to_vendor=lambda *args:"No data found"
+            self.assertEqual(worker.tradingagents({"symbol":"BRK.B","date":"2026-12-24"})["status"],"PARTIAL")
             class PartialGraph(FakeGraph):
                 def propagate(self,symbol,date):
                     return {}, "Hold"
@@ -83,5 +107,28 @@ class ResearchWorkerTest(TestCase):
             self.assertNotIn("SECRET",str(failure))
             self.assertIs(graph.create_llm_client,original)
 
+    def test_analyst_no_repeated_tool_loop_even_if_model_requests_tools(self):
+        m=ModuleType("langchain_core.messages")
+        m.AIMessage=lambda content:SimpleNamespace(content=content,tool_calls=[])
+        calls=[]
+        interface=SimpleNamespace(route_to_vendor=lambda *args:(calls.append(args) or "Dated evidence"))
+        model=SimpleNamespace(invoke=lambda prompt:SimpleNamespace(content="Not a final report",tool_calls=[{"name":"get_news"}]))
+        audit={}
+        with patch.dict(sys.modules,{"langchain_core.messages":m}):
+            r=worker.bounded_analyst_factory("news",interface,audit)(model)({"company_of_interest":"COST","trade_date":"2026-12-24"})
+        self.assertEqual(len(calls),2)
+        self.assertEqual(r["messages"][0].tool_calls,[])
+        self.assertFalse(audit["news"]["modelReport"])
+        self.assertIn("did not return a usable",r["news_report"])
+
+    def test_source_unavailability_and_context_bounds(self):
+        self.assertEqual(worker.collected_text("Error fetching global news: SECRET"),"")
+        self.assertEqual(worker.collected_text("No news found for COST"),"")
+        self.assertLess(len(worker.collected_text("A"*9000)),3500)
+        req=worker.analyst_requests("market","COST","2026-12-24")
+        self.assertEqual(req[0],("get_stock_data",("COST","2026-11-24","2026-12-25")))
+        self.assertEqual(worker.safe_diagnostic(type("GraphRecursionError",(Exception,),{})("limit"),"execution")["category"],"graph step limit")
+
 if __name__=="__main__":
     main()
+
