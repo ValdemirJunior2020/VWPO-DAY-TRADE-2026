@@ -35,13 +35,43 @@ export function inputFor(key,s,now,coverage={},round=0){
    if(key==='nautilus')return session(now).open?[]:[{...c,asOf:now}];
    if(key==='kronos'){
      const end=c.bars.at(-1).time+FIVE;
-     if(!session(now).open||now-end>=FIVE)return [];
-     const horizon=Array.from({length:6},(_,i)=>end+i*FIVE).filter(t=>session(t).open&&session(t).date===session(now).date);
-     return horizon.length?[{...c,bars:c.bars.slice(-128),horizon,asOf:now}]:[];
+     if(session(now).open){
+       if(now-end>=FIVE)return [];
+       const horizon=Array.from({length:6},(_,i)=>end+i*FIVE).filter(t=>session(t).open&&session(t).date===session(now).date);
+       return horizon.length?[{...c,mode:'LIVE_FORECAST',bars:c.bars.slice(-128),horizon,asOf:now}]:[];
+     }
+     // Hold out the last six contiguous completed candles of one session.
+     // No held-out OHLCV reaches the forecasting worker. The host scores after inference.
+     const date=session(c.bars.at(-1).time).date;
+     const same=c.bars.filter(b=>session(b.time).date===date);
+     const target=same.slice(-6),train=c.bars.filter(b=>b.time<target[0]?.time).slice(-128);
+     if(target.length!==6||train.length<30||train.at(-1).time+FIVE!==target[0].time||
+       target.some((b,i)=>i>0&&b.time!==target[i-1].time+FIVE))return [];
+     if(coverage[c.symbol]?.lastHoldoutEnd===end)return [];
+     return [{symbol:c.symbol,quoteKind:c.quoteKind,mode:'HISTORICAL_HOLDOUT',bars:train,
+       horizon:target.map(b=>b.time),asOf:target[0].time,holdoutActuals:target.map(b=>b.close),holdoutEnd:end}];
    }
    return [];
  });
  return chooseResearchCandidate(candidates,priority,coverage,round,rankOrder)??null;
+}
+// Score only an exact, finite forecast for the sealed six-candle window.
+export function scoreHoldout(input,result){
+ if(input.mode!=='HISTORICAL_HOLDOUT'||result.status!=='COMPLETE')return result;
+ const lastClose=input.bars.at(-1).close;
+ const forecasts=result.forecasts;
+ if(!Array.isArray(forecasts)||forecasts.length!==input.horizon.length||
+    forecasts.some((f,i)=>Date.parse(f.candleStart)!==input.horizon[i]||!Number.isFinite(f.close)||f.close<=0))
+   return {status:'UNAVAILABLE',mode:input.mode,detail:'Kronos returned an invalid holdout forecast; not scored'};
+ const scored=forecasts.map((f,i)=>({...f,actualClose:input.holdoutActuals[i],
+   absoluteError:Math.abs(f.close-input.holdoutActuals[i]),
+   baselineAbsoluteError:Math.abs(lastClose-input.holdoutActuals[i]),
+   directionCorrect:Math.sign(f.close-lastClose)===Math.sign(input.holdoutActuals[i]-lastClose)}));
+ const avg=k=>scored.reduce((n,f)=>n+Number(f[k]),0)/scored.length;
+ return {...result,mode:input.mode,lastClose,feed:input.quoteKind,forecasts:scored,
+   detail:'Kronos-small · historical six-candle holdout · not a live prediction or proof of profit',
+   evaluation:{candles:scored.length,cutoff:new Date(input.asOf).toISOString(),mae:avg('absoluteError'),
+     naiveLastCloseMae:avg('baselineAbsoluteError'),directionAccuracy:avg('directionCorrect')}};
 }
 const cleanError=e=>String(e?.message||'Unavailable').slice(0,160);
 export function createFreeResearch(root,{clock=Date.now,runner}={}){
@@ -67,6 +97,11 @@ export function createFreeResearch(root,{clock=Date.now,runner}={}){
    for(const m of MODULES){
      let installed=false;try{await access(join(root,'research','.venv-'+m.key,'.ready'));installed=true}catch{}
      report.modules[m.key]={...report.modules[m.key],name:m.name,installed,status:installed?'WAITING':'NOT INSTALLED'};
+     // One immediate retry after the native-adapter migration; keep history and coverage.
+     if(m.key==='tradingagents'&&installed&&report.modules[m.key].adapterRevision!=='native-ollama-v1'){
+       report.modules[m.key].adapterRevision='native-ollama-v1';
+       report.modules[m.key].lastAttempt=0;
+     }
    }
    ready=true;
  }
@@ -76,7 +111,7 @@ export function createFreeResearch(root,{clock=Date.now,runner}={}){
    try{
      const now=clock();
      let scored=false;
-     for(const entry of report.history.filter(x=>x.module==='kronos'&&Array.isArray(x.forecasts))){
+     for(const entry of report.history.filter(x=>x.module==='kronos'&&x.mode!=='HISTORICAL_HOLDOUT'&&Array.isArray(x.forecasts))){
        const chart=s.charts?.[entry.symbol];if(!chart||chart.quoteKind!==entry.feed)continue;
        const bars=validateBars(chart.bars,now);
        for(const forecast of entry.forecasts){
@@ -100,11 +135,15 @@ export function createFreeResearch(root,{clock=Date.now,runner}={}){
        report.modules[m.key]={...row,status:'RUNNING',lastAttempt:now,symbol:input.symbol};
        await persist();
        let result;
-       try{result=await run(m,input)}catch(e){result={status:'UNAVAILABLE',detail:cleanError(e)}}
+       try{
+         const {holdoutActuals,holdoutEnd,...workerInput}=input;
+         result=await run(m,workerInput);
+         if(m.key==='kronos')result=scoreHoldout(input,{...result,mode:input.mode});
+       }catch(e){result={status:'UNAVAILABLE',detail:cleanError(e),...(input.mode?{mode:input.mode}:{})}}
        if(closed)return;
        const entry={...result,at:new Date(clock()).toISOString(),symbol:input.symbol,module:m.key};
        report.modules[m.key]={...report.modules[m.key],status:result.status,lastResult:entry};
-       coverage[input.symbol]={...coverage[input.symbol],lastStatus:result.status,completed:previous.completed+(result.status==='COMPLETE'?1:0),lastCompleted:result.status==='COMPLETE'?entry.at:previous.lastCompleted??null};
+       coverage[input.symbol]={...coverage[input.symbol],lastStatus:result.status,completed:previous.completed+(result.status==='COMPLETE'?1:0),lastCompleted:result.status==='COMPLETE'?entry.at:previous.lastCompleted??null,...(input.mode==='HISTORICAL_HOLDOUT'&&result.status==='COMPLETE'?{lastHoldoutEnd:input.holdoutEnd}:{})};
        report.history.push(entry);report.history=report.history.slice(-500);await persist();break;
      }
    }catch{ /* optional diagnostics never pause the paper engine */ }finally{busy=false;}
