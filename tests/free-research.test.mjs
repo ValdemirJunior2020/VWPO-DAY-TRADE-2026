@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {isolatedEnv,inputFor,createFreeResearch} from '../free-research.mjs';
+import {isolatedEnv,inputFor,createFreeResearch,scoreHoldout} from '../free-research.mjs';
 const time=Date.parse('2026-12-28T17:30:00Z');
 const rows=Array.from({length:30},(_,i)=>({time:time-(30-i)*300000,open:100,high:101,low:99,close:100,volume:100}));
 const state={charts:{NVDA:{bars:rows,quoteKind:'ALPACA_IEX'}},watchlist:[]};
@@ -32,5 +32,43 @@ test('worker results and failures are recorded separately without mutating portf
  await r.init();await r.tick(state);assert.deepEqual(state,before);assert.equal(r.report().modules.kronos.status,'UNAVAILABLE');assert.equal(r.report().history.length,1);
  const p=JSON.parse(await readFile(join(root,'data','free-research.json'),'utf8'));assert.equal(p.history[0].module,'kronos');
  await r.tick(state);assert.equal(r.report().history.length,1);
+ }finally{await rm(root,{recursive:true,force:true})}
+});
+
+const closedTime=Date.parse('2026-12-28T22:00:00Z');
+const historicalRows=Array.from({length:40},(_,i)=>({time:time+3600000-(40-i)*300000,open:100+i/10,high:102+i/10,low:99+i/10,close:100+i/10,volume:100}));
+const closedState={charts:{NVDA:{bars:historicalRows,quoteKind:'ALPACA_IEX'}}};
+test('Kronos closed-session evaluation seals the six target candles before inference',()=>{
+ const input=inputFor('kronos',closedState,closedTime);
+ assert.equal(input.mode,'HISTORICAL_HOLDOUT');assert.equal(input.bars.length,34);assert.equal(input.horizon.length,6);
+ assert.ok(input.bars.every(b=>b.time+300000<=input.asOf));
+ assert.equal(input.asOf,input.horizon[0]);assert.deepEqual(input.holdoutActuals,historicalRows.slice(-6).map(b=>b.close));
+ assert.equal(inputFor('kronos',closedState,closedTime,{NVDA:{lastHoldoutEnd:input.holdoutEnd}}),null);
+ const gapped=structuredClone(closedState);gapped.charts.NVDA.bars.splice(-3,1);
+ assert.equal(inputFor('kronos',gapped,closedTime),null);
+});
+test('holdout accuracy compares forecasts with the last-close baseline; rejects incomplete or misaligned output',()=>{
+ const input=inputFor('kronos',closedState,closedTime);
+ const predictions=input.horizon.map((t,i)=>({candleStart:new Date(t).toISOString(),close:input.holdoutActuals[i]}));
+ const result=scoreHoldout(input,{status:'COMPLETE',forecasts:predictions});
+ assert.equal(result.evaluation.mae,0);assert.ok(result.evaluation.naiveLastCloseMae>0);assert.equal(result.evaluation.directionAccuracy,1);
+ assert.equal(result.mode,'HISTORICAL_HOLDOUT');
+ assert.equal(scoreHoldout(input,{status:'COMPLETE',forecasts:predictions.slice(1)}).status,'UNAVAILABLE');
+ assert.equal(scoreHoldout(input,{status:'COMPLETE',forecasts:predictions.map(f=>({...f,close:NaN}))}).status,'UNAVAILABLE');
+});
+test('holdout actuals stay out of the worker input and scored results persist without duplicate holdouts',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'alpaca-holdout-'));let n=0,now=closedTime;
+ try{
+ const dir=join(root,'research','.venv-kronos');await mkdir(dir,{recursive:true});await writeFile(join(dir,'.ready'),'installed');
+ const r=createFreeResearch(root,{clock:()=>now,runner:async(m,input)=>{
+   n++;assert.equal(input.holdoutActuals,undefined);assert.equal(input.holdoutEnd,undefined);
+   assert.ok(input.bars.every(b=>b.time+300000<=input.asOf));
+   return {status:'COMPLETE',forecasts:input.horizon.map(t=>({candleStart:new Date(t).toISOString(),close:input.bars.at(-1).close}))};
+ }});
+ await r.init();await r.tick(closedState);assert.equal(n,1);
+ assert.equal(r.report().history[0].evaluation.mae,r.report().history[0].evaluation.naiveLastCloseMae);
+ now+=600000;await r.tick(closedState);assert.equal(n,1);
+ const r2=createFreeResearch(root,{clock:()=>now,runner:async()=>{n++;throw Error('duplicate')}});
+ await r2.init();await r2.tick(closedState);assert.equal(n,1);
  }finally{await rm(root,{recursive:true,force:true})}
 });
