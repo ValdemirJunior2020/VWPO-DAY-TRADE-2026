@@ -39,14 +39,15 @@ export function analyze(row,now,marketTrend=null,allowed){
 
 
 
-export const BROAD_ENTRY_POLICY='broad-relative-strength-v2';
+export const BROAD_ENTRY_POLICY='broad-active-v3';
+const LEGACY_BROAD_POLICY='broad-relative-strength-v2';
 // Weak-market exception for virtual broad accounts only. No missing/stale
 // benchmark bypass, no AI opinion, no change to the original analyze() gate.
-export function analyzeBroad(row,now,benchmark,allowed){
+function analyzeBroadV2(row,now,benchmark,allowed){
  const bm=benchmark&&benchmark.quoteKind==='ALPACA_IEX'&&fresh(benchmark,now,allowed)&&session(benchmark.time).open&&session(benchmark.time).date===session(now).date?indicators(benchmark,now):null;
  const trend=bm?(bm.e9>=bm.e21?'UP':'DOWN'):null;
  const strict=analyze(row,now,trend,allowed);
- const evidence={policy:BROAD_ENTRY_POLICY,benchmark:benchmark?.symbol??null,trend,exception:false};
+ const evidence={policy:LEGACY_BROAD_POLICY,benchmark:benchmark?.symbol??null,trend,exception:false};
  if(trend!=='DOWN')return {...strict,entryEvidence:evidence};
  const candidate=analyze(row,now,'UP',allowed);
  const m=candidate.metrics;
@@ -62,4 +63,39 @@ export function analyzeBroad(row,now,benchmark,allowed){
  const strong=candidate.score>=80&&m.relVolume>=1.2&&m.e9>m.e21&&m.last.close>m.vwap&&bm.last.time===cutoff&&stockReturn!==null&&stockReturn>0&&excess!==null&&excess>=.25;
  const details={...evidence,stockReturn15mPct:stockReturn,benchmarkReturn15mPct:marketReturn,excess15mPct:excess,exception:strong,reason:strong?'Strong stock exception: positive relative momentum and confirmed high-score setup':'Relative-strength exception not qualified'};
  return strong?{...candidate,reason:'Weak-market relative-strength exception · '+candidate.reason,entryEvidence:details}:{...strict,reason:strict.reason+' · '+details.reason,entryEvidence:details};
+}
+
+
+// Rolling 30-minute setup: use only seven consecutive completed regular-session
+// candles, never fabricate an opening bar or substitute stale data.
+export function rollingEvidence(row,now,allowed){
+ if(row?.quoteKind!=='ALPACA_IEX'||!fresh(row,now,allowed)||!session(now).open||!session(row.time).open||session(row.time).date!==session(now).date)return null;
+ const bars=validateBars(row.bars,now).filter(b=>session(b.time).date===session(now).date).slice(-7);
+ if(bars.length!==7||bars.some((b,i)=>i&&b.time-bars[i-1].time!==FIVE)||now-bars.at(-1).time-FIVE>390000||bars.some(b=>b.volume<=0))return null;
+ const last=bars.at(-1),prev=bars.at(-2),prior=bars.slice(0,-1);
+ const atr=avg(bars.slice(1).map((b,i)=>Math.max(b.high-b.low,Math.abs(b.high-bars[i].close),Math.abs(b.low-bars[i].close))));
+ const relVolume=last.volume/avg(prior.map(b=>b.volume));
+ const change=(a,b)=>100*(a/b-1);
+ return {bars,last,prev,atr,relVolume,return15:change(last.close,bars[3].close),return30:change(last.close,bars[0].close),return5:change(last.close,prev.close),mean:avg(prior.map(b=>b.close)),quoteDrift:change(row.price,last.close)};
+}
+export function analyzeBroad(row,now,benchmark,allowed){
+ const strict=analyzeBroadV2(row,now,benchmark,allowed);
+ if(strict.qualified)return strict;
+ const m=rollingEvidence(row,now,allowed),bm=rollingEvidence(benchmark,now,allowed);
+ const evidence={policy:BROAD_ENTRY_POLICY,benchmark:benchmark?.symbol??null,legacyReason:strict.reason};
+ const fail=reason=>({...strict,reason:'Active V3: '+reason,entryEvidence:{...evidence,reason}});
+ if(!m)return fail('Need fresh IEX quote and seven contiguous completed bars');
+ if(!bm||bm.last.time!==m.last.time)return fail('Need aligned fresh IEX benchmark and seven completed bars');
+ const excess=m.return15-bm.return15;
+ const details={...evidence,stockReturn15mPct:m.return15,benchmarkReturn15mPct:bm.return15,excess15mPct:excess,relativeVolume:m.relVolume};
+ const weak=reason=>({...strict,reason:'Active V3: '+reason,entryEvidence:{...details,reason}});
+ if(Math.abs(m.quoteDrift)>.30||row.ask>m.last.close*1.0035)return weak('Quote has moved too far from confirmed candle');
+ if(!(m.atr>0)||m.relVolume<.65)return weak('Low rolling volume or missing ATR');
+ // Require actual upward price movement, even while the index is declining.
+ // No forced buys: weak stocks and unconfirmed rebounds remain ineligible.
+ const trend=m.return15>=.12&&m.return30>=.10&&m.last.close>m.mean&&m.last.close>m.prev.close&&excess>=.05;
+ const recovery=m.return15>=.10&&m.return5>=.08&&m.last.close>m.mean&&m.last.close>Math.max(m.prev.close,m.bars[4].close)&&m.bars[4].close<m.bars[3].close&&excess>=.10;
+ if(!trend&&!recovery)return weak('No positive rolling momentum or confirmed relative recovery');
+ const strategy=trend?'Active relative momentum':'Active pullback recovery';
+ return {...strict,qualified:true,score:Math.min(79,65+Math.round(Math.max(0,excess)*10)+Math.round(m.relVolume*2)),reason:strategy,strategy,metrics:{...strict.metrics,last:m.last,atr:m.atr,relVolume:m.relVolume},strategies:[...strict.strategies,{name:strategy,qualified:true,score:65,reason:strategy}],entryEvidence:{...details,reason:strategy,active:true}};
 }
