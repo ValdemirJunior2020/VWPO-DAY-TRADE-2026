@@ -4,7 +4,7 @@ import {join,resolve,extname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {snapshot,alpacaSnapshot,SYMBOLS} from './market-data.mjs';
 import {session} from './calendar.mjs';
-import {newState,step,publicState,enableBroad,isBroad,BROAD_IDS} from './engine.mjs';
+import {newState,step,publicState,enableAdaptive,isBroad,BROAD_IDS,ADAPTIVE_ID} from './engine.mjs';
 import {createFreeResearch} from './free-research.mjs';
 import {createMarketUniverse} from './market-universe.mjs';
 const root=fileURLToPath(new URL('.',import.meta.url)),dist=join(root,'dist');
@@ -22,10 +22,10 @@ try{lockHandle=await open(lock,'wx')}catch(e){
 }
 await lockHandle.writeFile(String(process.pid));await lockHandle.close();
 let state;
-try{state=JSON.parse(await readFile(file,'utf8'));if(state.version!==1||![2,4].includes(state.accounts?.length)||new Set(state.accounts.map(a=>a.id)).size!==state.accounts.length||!['carryover','intraday',...(state.accounts.length===4?BROAD_IDS:[])].every(id=>state.accounts.some(a=>a.id===id))||!Array.isArray(state.events)||!state.accounts.every(a=>a.initial===500&&Number.isFinite(a.cash)&&Array.isArray(a.positions)&&Array.isArray(a.unsettled)&&Array.isArray(a.trades)))throw Error('Invalid research state')}
+try{state=JSON.parse(await readFile(file,'utf8'));if(state.version!==1||![2,4,5].includes(state.accounts?.length)||new Set(state.accounts.map(a=>a.id)).size!==state.accounts.length||!['carryover','intraday',...(state.accounts.length>=4?BROAD_IDS:[]),...(state.accounts.length===5?[ADAPTIVE_ID]:[])].every(id=>state.accounts.some(a=>a.id===id))||!Array.isArray(state.events)||!state.accounts.every(a=>a.initial===500&&Number.isFinite(a.cash)&&Array.isArray(a.positions)&&Array.isArray(a.unsettled)&&Array.isArray(a.trades)))throw Error('Invalid research state')}
 catch(e){if(e.code!=='ENOENT'){await unlink(lock);throw Error('Research state cannot be read; preserve it and investigate')}state=newState()}
 const save=async s=>{const tmp=file+'.tmp';await writeFile(tmp,JSON.stringify(s,null,2),{mode:0o600});await rename(tmp,file)};
-state=enableBroad(state);
+state=enableAdaptive(state);
 await save(state);
 const freeResearch=createFreeResearch(root);
 await freeResearch.init().catch(()=>{});
@@ -71,7 +71,7 @@ async function expandedFeed(feed,now){
  const extra=requested.filter(x=>!baseRows.some(r=>r.symbol===x));
  let more=[];
  let reason='Rotating priority and liquidity-screened IEX candidates; held symbols always requested';
- if(extra.length){try{const result=await alpacaSnapshot(now,{...process.env,VWPO_ALPACA_FEED:'iex'},fetch,extra);if(result.status==='CONNECTED')more=result.rows;else reason=result.reason}catch{reason='Expanded IEX request unavailable; existing verified quotes only'}}
+ for(let i=0;i<extra.length;i+=40){try{const result=await alpacaSnapshot(now,{...process.env,VWPO_ALPACA_FEED:'iex'},fetch,extra.slice(i,i+40));if(result.status==='CONNECTED')more.push(...result.rows);else reason=result.reason}catch{reason='Expanded IEX request unavailable; existing verified quotes only'}}
  const broadRows=[...baseRows,...more];
  return {...feed,broadSymbols:approved,broadRows,broadStatus:broadRows.length?'CONNECTED':'WAITING',broadPoolSize:pool.priority.length+pool.broad.length,broadReason:reason};
 }
@@ -111,4 +111,5 @@ server.listen(port,'127.0.0.1',()=>{console.log('Alpaca Research: http://127.0.0
 const timer=setInterval(tick,60000);
 async function stop(){if(shutting)return;shutting=true;clearInterval(timer);server.close();freeResearch.stop();universe.stop();await serial;await unlink(lock).catch(()=>{});process.exit(0)}
 process.on('SIGINT',stop);process.on('SIGTERM',stop);
+
 
