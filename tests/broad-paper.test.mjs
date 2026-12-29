@@ -40,3 +40,53 @@ test('weak-market audit preserves the entry policy on closed trades',()=>{
  const next=step(s,{...feed([], [row('AVGO',t+1000,110)]),rows:[{...downBenchmark(),time:t+1000}]},t+1000);
  assert.ok(next.accounts.slice(2).every(a=>a.trades[0].entryEvidence.exception===true));
 });
+
+
+const rollingRow=(symbol,prices,at=t)=>{
+ const last=prices.at(-1);
+ return {...row(symbol,at,last),bars:prices.map((p,i)=>bar(t-(prices.length-i)*300000,p,1000))};
+};
+const rollingStock=()=>rollingRow('AVGO',[100,100.04,100.08,100.10,100.16,100.21,100.26]);
+const rollingMarket=()=>rollingRow('VOO',[101,100.95,100.9,100.85,100.8,100.75,100.7]);
+const activeFeed=(stock=rollingStock(),market=rollingMarket())=>({...feed(['AVGO'],[stock]),rows:[market]});
+test('active V3 buys a relative winner on rolling completed bars despite missing session opening bars',()=>{
+ const s=step(enableBroad(newState()),activeFeed(),t);
+ assert.equal(s.broadExperiment.policy,'broad-active-v3');
+ assert.equal(s.broadExperiment.qualified,1);
+ assert.ok(s.accounts.slice(0,2).every(a=>a.positions.length===0));
+ for(const a of s.accounts.slice(2)){
+  assert.equal(a.positions.length,1);
+  const p=a.positions[0];
+  assert.equal(p.strategy,'Active relative momentum');
+  assert.equal(p.entryEvidence.policy,'broad-active-v3');
+  assert.ok(p.cost<=125&&p.cost>=50);
+  assert.equal(p.targetNet,Math.round(p.cost*.005*100)/100);
+  assert.ok(p.stop>=p.entry*.9925);
+ }
+});
+test('active V3 rejects weak stocks, stale quotes, missing bars, stale benchmark and unaligned benchmark',()=>{
+ const stock=rollingStock(),market=rollingMarket();
+ const scenarios=[
+ activeFeed(rollingRow('AVGO',[101,100.95,100.9,100.87,100.8,100.75,100.7])),
+ activeFeed({...stock,time:t-90001}),
+ activeFeed({...stock,bars:stock.bars.filter((_,i)=>i!==2)}),
+ activeFeed(stock,{...market,time:t-90001}),
+ activeFeed(stock,{...market,bars:market.bars.map(b=>({...b,time:b.time-300000}))}),
+ activeFeed({...stock,price:101,bid:100.98,ask:101.02}),
+ ];
+ for(const f of scenarios)assert.ok(step(enableBroad(newState()),f,t).accounts.slice(2).every(a=>!a.positions.length));
+});
+test('active V3 cannot re-enter on the same completed bar and exits at its scaled net target',()=>{
+ const s=step(enableBroad(newState()),activeFeed(),t);
+ const later=step(s,activeFeed({...rollingStock(),time:t+1000}),t+1000);
+ assert.ok(later.accounts.slice(2).every(a=>a.positions.length===1));
+ const exit=step(later,activeFeed({...rollingStock(),time:t+2000,price:102,bid:101.98,ask:102.02}),t+2000);
+ assert.ok(exit.accounts.slice(2).every(a=>a.trades.length===1&&a.trades[0].net>=.6&&a.positions.length===0&&a.trades[0].fillType==='LOCAL_SIMULATION'));
+});
+test('active V3 retains independent intraday loss stop and profit-only carryover rules',()=>{
+ const s=step(enableBroad(newState()),activeFeed(),t);
+ const exit=step(s,activeFeed({...rollingStock(),time:t+2000,price:98,bid:97.98,ask:98.02}),t+2000);
+ assert.equal(exit.accounts[2].positions.length,1);
+ assert.equal(exit.accounts[3].positions.length,0);
+ assert.ok(exit.accounts[3].trades[0].net<0);
+});
