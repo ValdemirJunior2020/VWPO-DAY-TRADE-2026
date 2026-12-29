@@ -1,0 +1,17 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {newState,enableBroad,step,summary} from '../engine.mjs';
+import {fresh,alpacaSnapshot} from '../market-data.mjs';
+const t=Date.parse('2026-12-28T15:35:00Z'),bar=(time,p,v=1000)=>({time,open:p-.1,high:p+.05,low:p-.13,close:p,volume:v});
+const c=[];
+for(let i=0;i<25;i++)c.push(bar(Date.parse('2026-12-24T15:15:00Z')+i*300000,100+(i%2?.15:-.12)+i*.005));
+for(let i=0;i<12;i++)c.push(bar(Date.parse('2026-12-28T14:30:00Z')+i*300000,100+(i%2?.2:-.15)+i*.02));
+c.push(bar(t-300000,100.75,2500));
+const row=(symbol,at=t,price=100.75)=>({symbol,time:at,price,bid:price-.02,ask:price+.02,spread:.0004,bars:structuredClone(c),quoteKind:'ALPACA_IEX'});
+const feed=(symbols=['AVGO','JPM','COST','ORCL'],rows=symbols.map(x=>row(x)))=>({status:'CONNECTED',rows:[row('VOO')],broadStatus:'CONNECTED',broadRows:rows,broadSymbols:symbols});
+test('migration preserves original balances and is idempotent',()=>{const original=newState();original.accounts[0].cash=321;const s=enableBroad(original);assert.deepEqual(s.accounts.slice(0,2),original.accounts);assert.deepEqual(s.accounts.slice(2).map(a=>summary(a).equity),[500,500]);assert.deepEqual(enableBroad(s),s)});
+test('broad experiment buys approved new symbols independently with bounded exposure',()=>{const s=step(enableBroad(newState()),feed(),t);for(const a of s.accounts.slice(2)){assert.equal(a.positions.length,3);assert.equal(new Set(a.positions.map(p=>p.symbol)).size,3);assert.ok(a.positions.every(p=>p.cost<=125));assert.ok(a.cash>=125);assert.equal(a.entries['2026-12-28'],3)}assert.ok(s.accounts.slice(0,2).every(a=>a.positions.every(p=>p.symbol==='VOO')));assert.equal(s.broadExperiment.qualified,4);assert.ok(s.broadExperiment.accounts.every(a=>a.decisions.some(d=>d.reason==='Position limit')))});
+test('unapproved, stale, non-IEX and closed quotes cannot buy',()=>{const f=feed(['AVGO','JPM','COST'],[row('UNAPPROVED'),row('AVGO',t-100000),{...row('JPM'),quoteKind:'ALPACA_SIP'},row('COST',t-300000)]);assert.ok(step(enableBroad(newState()),f,t).accounts.slice(2).every(a=>!a.positions.length));assert.equal(fresh(row('AVGO'),t),false)});
+test('held symbols can exit after rotating out; intraday exits on loss',()=>{const s=step(enableBroad(newState()),feed(['AVGO']),t);const f=feed([], [row('AVGO',t+1000,95)]);const v=step(s,f,t+1000);assert.equal(v.accounts[2].positions.length,1);assert.equal(v.accounts[3].positions.length,0);assert.ok(v.accounts[3].trades[0].net<0)});
+test('paused broad experiment cannot buy',()=>{const s=enableBroad(newState());s.paused=true;assert.ok(step(s,feed(),t).accounts.slice(2).every(a=>!a.positions.length))});
+test('expanded snapshot makes only GETs to fixed paper/data origins',async()=>{const calls=[];const adapter=async(url,o)=>{calls.push([url,o.method]);return {ok:true,json:async()=>url.endsWith('/account')?{status:'ACTIVE',id:'test'}:url.endsWith('/clock')?{is_open:true}:url.includes('/quotes/')?{quotes:{AVGO:{bp:100.73,ap:100.77,t:new Date(t).toISOString()}}}:{bars:{AVGO:c.map(b=>({t:new Date(b.time).toISOString(),o:b.open,h:b.high,l:b.low,c:b.close,v:b.volume}))}}}};const d=await alpacaSnapshot(t,{VWPO_ALPACA_KEY:'x',VWPO_ALPACA_SECRET:'y'},adapter,['AVGO']);assert.equal(d.rows[0].symbol,'AVGO');assert.ok(calls.every(([url,method])=>method==='GET'&&/^https:\/\/(paper-api|data)\.alpaca\.markets\/v2\//.test(url)&&!url.includes('/orders')))});
