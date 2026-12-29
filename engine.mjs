@@ -3,14 +3,16 @@ import {session,nextSettlement} from './calendar.mjs';
 import {SYMBOLS,fresh,validateBars} from './market-data.mjs';
 import {analyze,analyzeBroad,BROAD_ENTRY_POLICY,indicators,rollingEvidence} from './strategies.mjs';
 import {ADAPTIVE_ID,ADAPTIVE_POLICY,analyzeAdaptive,replayReport} from './adaptive.mjs';
-export {ADAPTIVE_ID};
+import {HYBRID_ID,HYBRID_RULES,hybridPlan,updateHybridProtection,pairedReport} from './hybrid-stop.mjs';
+export {ADAPTIVE_ID,HYBRID_ID};
 export const INITIAL=500, MODEL_SLIPPAGE=.0005, COST=.01;
 const round=n=>Math.round(n*100)/100, qtyFloor=n=>Math.floor(n*1e6)/1e6;
 function account(id){return {id,initial:INITIAL,cash:INITIAL,unsettled:[],positions:[],trades:[],marks:{},daily:[],high:INITIAL,drawdown:0,entries:{},equity:INITIAL,realized:0,lastAction:'Waiting for qualified data',lastSignal:null,entryBars:{}}}
 export function newState(){return {version:1,paused:false,createdAt:new Date().toISOString(),lastTick:null,session:null,feed:{status:'WAITING',reason:'Awaiting first scan'},watchlist:[],charts:{},accounts:[account('carryover'),account('intraday')],events:[],research:{status:'WAITING',agents:[]},baseline:null}}
 export const BROAD_IDS=['broad-carryover','broad-intraday'];
-export const isBroad=a=>BROAD_IDS.includes(a.id)||a.id===ADAPTIVE_ID;
+export const isBroad=a=>BROAD_IDS.includes(a.id)||a.id===ADAPTIVE_ID||a.id===HYBRID_ID;
 export function enableAdaptive(state){const s=enableBroad(state);if(!s.accounts.some(a=>a.id===ADAPTIVE_ID))s.accounts.push(account(ADAPTIVE_ID));return s;}
+export function enableHybrid(state){const s=enableAdaptive(state);if(!s.accounts.some(a=>a.id===HYBRID_ID))s.accounts.push(account(HYBRID_ID));return s;}
 export function enableBroad(state){
  const s=structuredClone(state);
  for(const id of BROAD_IDS)if(!s.accounts.some(a=>a.id===id))s.accounts.push(account(id));
@@ -28,14 +30,17 @@ export function summary(a,now=Date.now()){
 function mark(a,row){if(!a.marks[row.symbol]||row.time>a.marks[row.symbol].time)a.marks[row.symbol]={bid:row.bid,time:row.time}}
 function buy(a,c,row,now,ss,config){
  a.entryBars??={};const signalBar=c.metrics.last.time;if(a.positions.length>=(config.maxPositions??1)||a.positions.some(p=>p.symbol===row.symbol)||a.entries[ss.date]>=config.maxDailyEntries||a.cash<=1||a.entryBars[row.symbol]>=signalBar)return false;
- const price=row.ask*(1+MODEL_SLIPPAGE),max=Math.min(config.maxPosition,a.cash),qty=qtyFloor((max-COST)/price);
+ const price=row.ask*(1+MODEL_SLIPPAGE),max=Math.min(config.maxPosition,a.cash),hybrid=a.id===HYBRID_ID;
+ const plan=hybrid?hybridPlan(row.bars,now,price,row.bid,max):null;
+ if(hybrid&&!plan?.qty)return false;
+ const qty=hybrid?plan.qty:qtyFloor((max-COST)/price);
  const adaptive=a.id===ADAPTIVE_ID&&c.entryEvidence?.policy===ADAPTIVE_POLICY;
  const active=isBroad(a)&&c.entryEvidence?.active===true;
  if((active||adaptive)&&max<50)return false;
  if(!(qty>0)||qty*price<1)return false;
- const cost=Math.ceil((qty*price+COST)*100-1e-8)/100;
+ const cost=hybrid?plan.cost:Math.ceil((qty*price+COST)*100-1e-8)/100;
  if(cost>a.cash||cost>config.maxPosition)return false;
- a.cash=round(a.cash-cost);a.positions.push({id:randomUUID(),symbol:row.symbol,qty,entry:price,cost,openedAt:now,openedDate:ss.date,strategy:c.strategy,stop:adaptive?price*(1-c.entryEvidence.riskPct/100):Math.max(.01,price-c.metrics.atr*1.5,active?price*.9925:0),targetNet:adaptive?round(cost*c.entryEvidence.targetPct/100):active?round(cost*.005):config.targetNet,quoteKind:row.quoteKind,...(c.entryEvidence?{entryEvidence:c.entryEvidence}:{}),bestNet:null,lastObserved:row.time});
+ a.cash=round(a.cash-cost);a.positions.push({id:randomUUID(),symbol:row.symbol,qty,entry:price,cost,openedAt:now,openedDate:ss.date,strategy:c.strategy,stop:hybrid?plan.stop:adaptive?price*(1-c.entryEvidence.riskPct/100):Math.max(.01,price-c.metrics.atr*1.5,active?price*.9925:0),targetNet:hybrid?plan.targetNet:adaptive?round(cost*c.entryEvidence.targetPct/100):active?round(cost*.005):config.targetNet,quoteKind:row.quoteKind,...(c.entryEvidence?{entryEvidence:c.entryEvidence}:{}),bestNet:null,lastObserved:row.time,...(hybrid?{hybridRisk:plan,breakEvenActivated:false}:{})});
  a.entries[ss.date]=(a.entries[ss.date]||0)+1;a.entryBars[row.symbol]=signalBar;a.lastAction='Simulated BUY '+row.symbol+' · '+c.strategy;a.lastSignal=c.strategy;return true;
 }
 function checkExit(a,p,row,now,ss,config,allowed){
@@ -43,14 +48,16 @@ function checkExit(a,p,row,now,ss,config,allowed){
  p.lastObserved=row.time;
  const proceeds=Math.floor((p.qty*row.bid*(1-MODEL_SLIPPAGE)-COST)*100+1e-8)/100,net=round(proceeds-p.cost);
  p.bestNet=Math.max(p.bestNet??-Infinity,net);
- let reason=null;
- if(config.trailing){
+ const hybrid=a.id===HYBRID_ID;
+ if(hybrid)updateHybridProtection(p,net);
+ let reason=hybrid&&config.hybridHalt?'Hybrid daily loss halt':null;
+ if(!reason&&config.trailing){
     if(net>=p.targetNet&&p.bestNet>=p.targetNet&&net<=Math.max(p.targetNet,p.bestNet*.7))reason='Trailing profit';
- }else if(net>=p.targetNet)reason='Net profit target';
- if(a.id.endsWith('intraday')&&!reason){if(ss.date!==p.openedDate)reason='Unresolved close from prior session';else if(ss.minute>=ss.closeMinute-5)reason='Intraday session close';else if(row.bid<=p.stop)reason='Intraday ATR stop';else if(a.id===ADAPTIVE_ID&&now-p.openedAt>=75*60000)reason='V4 time exit'}
+ }else if(!reason&&net>=p.targetNet)reason='Net profit target';
+ if(a.id.endsWith('intraday')&&!reason){if(ss.date!==p.openedDate)reason='Unresolved close from prior session';else if(ss.minute>=ss.closeMinute-5)reason='Intraday session close';else if(row.bid<=p.stop)reason=hybrid?(p.breakEvenActivated?'Hybrid break-even stop':'Hybrid ATR structure stop'):'Intraday ATR stop';else if(hybrid&&now-p.openedAt>=HYBRID_RULES.maxHoldingMs)reason='Hybrid 45-minute time exit';else if(a.id===ADAPTIVE_ID&&now-p.openedAt>=75*60000)reason='V4 time exit'}
  if(!reason)return null;
  const settlement=nextSettlement(ss.date);
- const trade={id:p.id,symbol:p.symbol,qty:p.qty,entry:p.entry,exit:row.bid*(1-MODEL_SLIPPAGE),cost:p.cost,proceeds,net,strategy:p.strategy,openedAt:p.openedAt,closedAt:now,reason,settlement,fillType:'LOCAL_SIMULATION',...(p.entryEvidence?{entryEvidence:p.entryEvidence}:{}),quoteKind:row.quoteKind};
+ const trade={id:p.id,symbol:p.symbol,qty:p.qty,entry:p.entry,exit:row.bid*(1-MODEL_SLIPPAGE),cost:p.cost,proceeds,net,strategy:p.strategy,openedAt:p.openedAt,closedAt:now,reason,settlement,fillType:'LOCAL_SIMULATION',...(p.entryEvidence?{entryEvidence:p.entryEvidence}:{}),quoteKind:row.quoteKind,...(hybrid?{hybridRisk:p.hybridRisk,finalStop:p.stop,breakEvenActivated:p.breakEvenActivated}:{})};
  a.trades.push(trade);a.realized=round(a.realized+net);a.unsettled.push({date:settlement,amount:proceeds});a.positions=a.positions.filter(x=>x.id!==p.id);a.lastAction='Simulated SELL '+p.symbol+' · '+reason;return trade;
 }
 export function config(env=process.env){
@@ -78,27 +85,33 @@ export function step(state,feed,now=Date.now(),cfg=config()){
  const broadBenchmarkRows=[...broadRows,...rows].filter(r=>r.quoteKind==='ALPACA_IEX'&&['VOO','SPY'].includes(r.symbol)&&fresh(r,now));
  const broadBench=broadBenchmarkRows.find(r=>r.symbol==='VOO'&&indicators(r,now))||broadBenchmarkRows.find(r=>r.symbol==='SPY'&&indicators(r,now))||broadBenchmarkRows.find(r=>rollingEvidence(r,now,['VOO','SPY']))||null;
  const broadCandidates=qualify(broadRows.filter(r=>approved.includes(r.symbol)),[...new Set([...broadAllowed,...SYMBOLS])],true,broadBench);
- const adaptiveEnabled=s.accounts.some(a=>a.id===ADAPTIVE_ID);
+ const hybridEnabled=s.accounts.some(a=>a.id===HYBRID_ID),adaptiveEnabled=s.accounts.some(a=>a.id===ADAPTIVE_ID)||hybridEnabled;
  const adaptiveCandidates=adaptiveEnabled?broadRows.filter(r=>approved.includes(r.symbol)).map(r=>analyzeAdaptive(r,broadBench,now,broadAllowed)).sort((a,b)=>Number(b.qualified)-Number(a.qualified)||b.score-a.score):[];
  if(adaptiveEnabled){s.adaptiveExperiment={policy:ADAPTIVE_POLICY,at:s.lastTick,qualified:adaptiveCandidates.filter(c=>c.qualified).length,candidates:adaptiveCandidates.map(c=>({symbol:c.symbol,qualified:c.qualified,score:c.score,reason:c.reason})),decisions:[]};if(ss.open&&(!s.adaptiveReplay?.at||now-Date.parse(s.adaptiveReplay.at)>=15*60000)){s.adaptiveReplay={...replayReport(s.charts,now),at:s.lastTick}}}
+ if(hybridEnabled){s.hybridExperiment={policy:HYBRID_RULES.policy,at:s.lastTick,rules:HYBRID_RULES,qualified:adaptiveCandidates.filter(c=>c.qualified).length,decisions:[]};if(ss.open&&(!s.hybridReplay?.at||now-Date.parse(s.hybridReplay.at)>=15*60000))s.hybridReplay=pairedReport(s.charts,now);}
  const audit={policy:BROAD_ENTRY_POLICY,at:s.lastTick,approvedPool:feed.broadPoolSize??0,requested:approved.length,fresh:broadRows.length,qualified:broadCandidates.filter(c=>c.qualified).length,reason:feed.broadReason??'Broad experiment awaiting eligible data',candidates:approved.map(symbol=>{const c=broadCandidates.find(c=>c.symbol===symbol);return c?{symbol,qualified:c.qualified,score:c.score,reason:c.reason,strategy:c.strategy,entryEvidence:c.entryEvidence,price:broadRows.find(r=>r.symbol===symbol)?.price??null}:{symbol,qualified:false,score:0,reason:'No fresh eligible IEX quote',price:null}}),accounts:[]};
  for(const a of s.accounts){
-  const adaptive=a.id===ADAPTIVE_ID,broad=isBroad(a),acfg=adaptive?{...broadConfig(cfg),maxPositions:2,maxDailyEntries:4,trailing:false}:broad?broadConfig(cfg):cfg,arows=broad?broadRows:rows,acandidates=adaptive?adaptiveCandidates:broad?broadCandidates:candidates,allowed=broad?broadAllowed:SYMBOLS;
+  const hybrid=a.id===HYBRID_ID,adaptive=a.id===ADAPTIVE_ID,broad=isBroad(a),acfg=(adaptive||hybrid)?{...broadConfig(cfg),maxPositions:2,maxDailyEntries:4,trailing:false}:broad?broadConfig(cfg):cfg,arows=broad?broadRows:rows,acandidates=(adaptive||hybrid)?adaptiveCandidates:broad?broadCandidates:candidates,allowed=broad?broadAllowed:SYMBOLS;
+  if(hybrid&&ss.tradingDay&&a.hybridDaily?.date!==ss.date)a.hybridDaily={date:ss.date,baseline:equity(a),halted:false};
   release(a,ss.date);for(const r of arows)mark(a,r);
+  const updateHalt=()=>{if(hybrid&&ss.open&&a.hybridDaily){a.hybridDaily.net=round(equity(a)-a.hybridDaily.baseline);if(a.hybridDaily.net<=-HYBRID_RULES.dailyLoss)a.hybridDaily.halted=true;acfg.hybridHalt=a.hybridDaily.halted;}};
+  updateHalt();
   const decisions=[];
   if(ss.open&&!s.paused&&(broad?feed.broadStatus==='CONNECTED':feed.status==='CONNECTED')){
    let sold=false;
    for(const p of [...a.positions]){const t=checkExit(a,p,arows.find(r=>r.symbol===p.symbol),now,ss,acfg,allowed);if(t){sold=true;event(s,now,'SELL',a.id+' '+t.symbol+' '+t.net.toFixed(2)+' USD simulated')}}
+   updateHalt();
    for(const c of acandidates.filter(x=>x.qualified)){
     const r=arows.find(r=>r.symbol===c.symbol);
-    let reason=adaptive&&a.trades.some(t=>t.symbol===c.symbol&&now-t.closedAt<30*60000)?'V4 re-entry cooldown':sold?'Exit completed this tick':ss.minute>=ss.closeMinute-20?'Entry window closed':a.positions.length>=(acfg.maxPositions??1)?'Position limit':a.positions.some(p=>p.symbol===c.symbol)?'Already held':(a.entries[ss.date]||0)>=acfg.maxDailyEntries?'Daily entry limit':a.cash<=1?'Insufficient settled cash':(a.entryBars?.[c.symbol]??0)>=c.metrics.last.time?'Already used completed signal bar':null;
+    let reason=hybrid&&a.hybridDaily?.halted?'Hybrid daily loss halt':hybrid&&a.positions.some(p=>!arows.some(x=>x.symbol===p.symbol))?'Hybrid held quote unavailable':(adaptive||hybrid)&&a.trades.some(t=>t.symbol===c.symbol&&now-t.closedAt<30*60000)?'Adaptive re-entry cooldown':sold?'Exit completed this tick':ss.minute>=ss.closeMinute-20?'Entry window closed':a.positions.length>=(acfg.maxPositions??1)?'Position limit':a.positions.some(p=>p.symbol===c.symbol)?'Already held':(a.entries[ss.date]||0)>=acfg.maxDailyEntries?'Daily entry limit':a.cash<=1?'Insufficient settled cash':(a.entryBars?.[c.symbol]??0)>=c.metrics.last.time?'Already used completed signal bar':null;
+    if(!reason&&hybrid){const p=hybridPlan(r.bars,now,r.ask*(1+MODEL_SLIPPAGE),r.bid,Math.min(acfg.maxPosition,a.cash));if(!p.qty)reason=p.reason;}
     if(!reason){if(buy(a,c,r,now,ss,acfg)){event(s,now,'BUY',a.id+' '+c.symbol+' · '+c.strategy);reason='Simulated BUY'}else reason='Sizing or cash gate'}
     decisions.push({symbol:c.symbol,reason});
     // Preserve original one-entry-per-tick and candidate-selection behavior.
     if(!broad)break;
    }
   }else if(broad)decisions.push({symbol:null,reason:s.paused?'Paused':!ss.open?'Market closed':'No verified feed'});
-  if(adaptive)s.adaptiveExperiment.decisions=decisions;else if(broad)audit.accounts.push({id:a.id,decisions});
+  if(hybrid){s.hybridExperiment.decisions=decisions;s.hybridExperiment.daily=a.hybridDaily??null;}else if(adaptive)s.adaptiveExperiment.decisions=decisions;else if(broad)audit.accounts.push({id:a.id,decisions});
   if(a.positions.length&&a.id.endsWith('intraday')&&!ss.open)a.lastAction='Unclosed intraday position: waiting for next verified session/quote; no invented fill';
   a.equity=equity(a);a.high=Math.max(a.high,a.equity);a.drawdown=Math.max(a.drawdown,(a.high-a.equity)/a.high);
   if(ss.tradingDay)daily(a,ss.date);
