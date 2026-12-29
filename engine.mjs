@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {session,nextSettlement} from './calendar.mjs';
 import {SYMBOLS,fresh,validateBars} from './market-data.mjs';
-import {analyze,analyzeBroad,BROAD_ENTRY_POLICY,indicators} from './strategies.mjs';
+import {analyze,analyzeBroad,BROAD_ENTRY_POLICY,indicators,rollingEvidence} from './strategies.mjs';
 export const INITIAL=500, MODEL_SLIPPAGE=.0005, COST=.01;
 const round=n=>Math.round(n*100)/100, qtyFloor=n=>Math.floor(n*1e6)/1e6;
 function account(id){return {id,initial:INITIAL,cash:INITIAL,unsettled:[],positions:[],trades:[],marks:{},daily:[],high:INITIAL,drawdown:0,entries:{},equity:INITIAL,realized:0,lastAction:'Waiting for qualified data',lastSignal:null,entryBars:{}}}
@@ -26,10 +26,12 @@ function mark(a,row){if(!a.marks[row.symbol]||row.time>a.marks[row.symbol].time)
 function buy(a,c,row,now,ss,config){
  a.entryBars??={};const signalBar=c.metrics.last.time;if(a.positions.length>=(config.maxPositions??1)||a.positions.some(p=>p.symbol===row.symbol)||a.entries[ss.date]>=config.maxDailyEntries||a.cash<=1||a.entryBars[row.symbol]>=signalBar)return false;
  const price=row.ask*(1+MODEL_SLIPPAGE),max=Math.min(config.maxPosition,a.cash),qty=qtyFloor((max-COST)/price);
+ const active=isBroad(a)&&c.entryEvidence?.active===true;
+ if(active&&max<50)return false;
  if(!(qty>0)||qty*price<1)return false;
  const cost=Math.ceil((qty*price+COST)*100-1e-8)/100;
  if(cost>a.cash||cost>config.maxPosition)return false;
- a.cash=round(a.cash-cost);a.positions.push({id:randomUUID(),symbol:row.symbol,qty,entry:price,cost,openedAt:now,openedDate:ss.date,strategy:c.strategy,stop:Math.max(.01,price-c.metrics.atr*1.5),targetNet:config.targetNet,quoteKind:row.quoteKind,...(c.entryEvidence?{entryEvidence:c.entryEvidence}:{}),bestNet:null,lastObserved:row.time});
+ a.cash=round(a.cash-cost);a.positions.push({id:randomUUID(),symbol:row.symbol,qty,entry:price,cost,openedAt:now,openedDate:ss.date,strategy:c.strategy,stop:Math.max(.01,price-c.metrics.atr*1.5,active?price*.9925:0),targetNet:active?round(cost*.005):config.targetNet,quoteKind:row.quoteKind,...(c.entryEvidence?{entryEvidence:c.entryEvidence}:{}),bestNet:null,lastObserved:row.time});
  a.entries[ss.date]=(a.entries[ss.date]||0)+1;a.entryBars[row.symbol]=signalBar;a.lastAction='Simulated BUY '+row.symbol+' · '+c.strategy;a.lastSignal=c.strategy;return true;
 }
 function checkExit(a,p,row,now,ss,config,allowed){
@@ -70,7 +72,7 @@ export function step(state,feed,now=Date.now(),cfg=config()){
  const broadRows=(feed.broadRows||[]).filter(r=>broadAllowed.includes(r.symbol)&&r.quoteKind==='ALPACA_IEX'&&fresh(r,now,broadAllowed)&&ss.open&&session(r.time).open&&session(r.time).date===ss.date);
  for(const r of broadRows){const old=s.charts[r.symbol]?.quoteKind==='ALPACA_IEX'?s.charts[r.symbol].bars:[];const bars=validateBars([...old,...r.bars],now);r.bars=bars;if(!rows.some(x=>x.symbol===r.symbol&&x.quoteKind!=='ALPACA_IEX'))s.charts[r.symbol]={symbol:r.symbol,price:r.price,time:r.time,quoteKind:r.quoteKind,bars}}
  const broadBenchmarkRows=[...broadRows,...rows].filter(r=>r.quoteKind==='ALPACA_IEX'&&['VOO','SPY'].includes(r.symbol)&&fresh(r,now));
- const broadBench=broadBenchmarkRows.find(r=>r.symbol==='VOO'&&indicators(r,now))||broadBenchmarkRows.find(r=>r.symbol==='SPY'&&indicators(r,now))||null;
+ const broadBench=broadBenchmarkRows.find(r=>r.symbol==='VOO'&&indicators(r,now))||broadBenchmarkRows.find(r=>r.symbol==='SPY'&&indicators(r,now))||broadBenchmarkRows.find(r=>rollingEvidence(r,now,['VOO','SPY']))||null;
  const broadCandidates=qualify(broadRows.filter(r=>approved.includes(r.symbol)),[...new Set([...broadAllowed,...SYMBOLS])],true,broadBench);
  const audit={policy:BROAD_ENTRY_POLICY,at:s.lastTick,approvedPool:feed.broadPoolSize??0,requested:approved.length,fresh:broadRows.length,qualified:broadCandidates.filter(c=>c.qualified).length,reason:feed.broadReason??'Broad experiment awaiting eligible data',candidates:approved.map(symbol=>{const c=broadCandidates.find(c=>c.symbol===symbol);return c?{symbol,qualified:c.qualified,score:c.score,reason:c.reason,strategy:c.strategy,entryEvidence:c.entryEvidence,price:broadRows.find(r=>r.symbol===symbol)?.price??null}:{symbol,qualified:false,score:0,reason:'No fresh eligible IEX quote',price:null}}),accounts:[]};
  for(const a of s.accounts){
@@ -109,5 +111,6 @@ export function step(state,feed,now=Date.now(),cfg=config()){
  return s;
 }
 export function publicState(s,now=Date.now()){return {...s,accounts:s.accounts.map(a=>summary(a,now)),settings:{...config(),broad:broadConfig(config())},mode:'LOCAL PAPER SIMULATION · NO BROKER ORDERS'}}
+
 
 
