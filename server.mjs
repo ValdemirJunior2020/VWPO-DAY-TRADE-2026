@@ -4,7 +4,7 @@ import {join,resolve,extname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {snapshot,alpacaSnapshot,SYMBOLS} from './market-data.mjs';
 import {session} from './calendar.mjs';
-import {newState,step,publicState,enableAdaptive,isBroad,BROAD_IDS,ADAPTIVE_ID} from './engine.mjs';
+import {newState,step,publicState,enableHybrid,isBroad,BROAD_IDS,ADAPTIVE_ID,HYBRID_ID} from './engine.mjs';
 import {createFreeResearch} from './free-research.mjs';
 import {createMarketUniverse} from './market-universe.mjs';
 const root=fileURLToPath(new URL('.',import.meta.url)),dist=join(root,'dist');
@@ -22,10 +22,10 @@ try{lockHandle=await open(lock,'wx')}catch(e){
 }
 await lockHandle.writeFile(String(process.pid));await lockHandle.close();
 let state;
-try{state=JSON.parse(await readFile(file,'utf8'));if(state.version!==1||![2,4,5].includes(state.accounts?.length)||new Set(state.accounts.map(a=>a.id)).size!==state.accounts.length||!['carryover','intraday',...(state.accounts.length>=4?BROAD_IDS:[]),...(state.accounts.length===5?[ADAPTIVE_ID]:[])].every(id=>state.accounts.some(a=>a.id===id))||!Array.isArray(state.events)||!state.accounts.every(a=>a.initial===500&&Number.isFinite(a.cash)&&Array.isArray(a.positions)&&Array.isArray(a.unsettled)&&Array.isArray(a.trades)))throw Error('Invalid research state')}
+try{state=JSON.parse(await readFile(file,'utf8'));if(state.version!==1||![2,4,5,6].includes(state.accounts?.length)||new Set(state.accounts.map(a=>a.id)).size!==state.accounts.length||!['carryover','intraday',...(state.accounts.length>=4?BROAD_IDS:[]),...(state.accounts.length>=5?[ADAPTIVE_ID]:[]),...(state.accounts.length===6?[HYBRID_ID]:[])].every(id=>state.accounts.some(a=>a.id===id))||!Array.isArray(state.events)||!state.accounts.every(a=>a.initial===500&&Number.isFinite(a.cash)&&Array.isArray(a.positions)&&Array.isArray(a.unsettled)&&Array.isArray(a.trades)))throw Error('Invalid research state')}
 catch(e){if(e.code!=='ENOENT'){await unlink(lock);throw Error('Research state cannot be read; preserve it and investigate')}state=newState()}
 const save=async s=>{const tmp=file+'.tmp';await writeFile(tmp,JSON.stringify(s,null,2),{mode:0o600});await rename(tmp,file)};
-state=enableAdaptive(state);
+state=enableHybrid(state);
 await save(state);
 const freeResearch=createFreeResearch(root);
 await freeResearch.init().catch(()=>{});
