@@ -7,6 +7,7 @@ import {session} from './calendar.mjs';
 import {newState,step,publicState,enableHybrid,isBroad,BROAD_IDS,ADAPTIVE_ID,HYBRID_ID} from './engine.mjs';
 import {createFreeResearch} from './free-research.mjs';
 import {createMarketUniverse} from './market-universe.mjs';
+import {decisionRecord,journalSummary,appendDecision} from './decision-journal.mjs';
 const root=fileURLToPath(new URL('.',import.meta.url)),dist=join(root,'dist');
 const port=Number(process.env.VWPO_PORT||8796);
 if(!Number.isInteger(port)||port<1024||port>65535)throw Error('Invalid VWPO_PORT');
@@ -69,20 +70,20 @@ async function expandedFeed(feed,now){
  const requested=[...new Set([...approved,...held])];
  const baseRows=feed.rows.filter(r=>requested.includes(r.symbol)&&r.quoteKind==='ALPACA_IEX');
  const extra=requested.filter(x=>!baseRows.some(r=>r.symbol===x));
- let more=[];
+ let more=[],exits=(feed.exitRows||[]).filter(r=>requested.includes(r.symbol)&&r.quoteKind==='ALPACA_IEX');
  let reason='Rotating priority and liquidity-screened IEX candidates; held symbols always requested';
- for(let i=0;i<extra.length;i+=40){try{const result=await alpacaSnapshot(now,{...process.env,VWPO_ALPACA_FEED:'iex'},fetch,extra.slice(i,i+40));if(result.status==='CONNECTED')more.push(...result.rows);else reason=result.reason}catch{reason='Expanded IEX request unavailable; existing verified quotes only'}}
+ for(let i=0;i<extra.length;i+=40){try{const result=await alpacaSnapshot(now,{...process.env,VWPO_ALPACA_FEED:'iex'},fetch,extra.slice(i,i+40));exits.push(...(result.exitRows||[]));if(result.status==='CONNECTED')more.push(...result.rows);else reason=result.reason}catch{reason='Expanded IEX request unavailable; existing verified quotes only'}}
  const broadRows=[...baseRows,...more];
- return {...feed,broadSymbols:approved,broadRows,broadStatus:broadRows.length?'CONNECTED':'WAITING',broadPoolSize:pool.priority.length+pool.broad.length,broadReason:reason};
+ return {...feed,broadSymbols:approved,broadRows,broadExitRows:exits,broadStatus:broadRows.length?'CONNECTED':'WAITING',broadPoolSize:pool.priority.length+pool.broad.length,broadReason:reason};
 }
 async function tick(){
  if(busy||shutting)return;busy=true;
  try{
   const now=Date.now(),ss=session(now),feed=ss.open?await snapshot(now):{source:process.env.VWPO_DATA_SOURCE==='alpaca'?'Alpaca paper':'Lion monitor',kind:'READ_ONLY',status:'CLOSED',reason:ss.verified?'Regular market closed · monitoring resumes automatically':'Calendar unverified',rows:[]};
-  const [base,evidence,expanded]=await Promise.all([baseline(),lionEvidence(),expandedFeed(feed,now)]);await transaction(async()=>{const next=step(state,expanded,Date.now());next.baseline=base??state.baseline;next.externalEvidence=evidence??state.externalEvidence??null;const item=next.research.agents.find(a=>a.name==='Fundamental & news');if(item&&evidence){item.status=evidence.sources.length?'DATED EVIDENCE':'NO DATA';item.detail=evidence.ticker+' · '+evidence.sources.length+' source records, context only'}await save(next);state=next});
+  const [base,evidence,expanded]=await Promise.all([baseline(),lionEvidence(),expandedFeed(feed,now)]);await transaction(async()=>{const next=step(state,expanded,Date.now());next.baseline=base??state.baseline;next.externalEvidence=evidence??state.externalEvidence??null;const item=next.research.agents.find(a=>a.name==='Fundamental & news');if(item&&evidence){item.status=evidence.sources.length?'DATED EVIDENCE':'NO DATA';item.detail=evidence.ticker+' · '+evidence.sources.length+' source records, context only'}const record=decisionRecord(next,expanded);if(record)next.decisionJournal=journalSummary(state.decisionJournal,record);await save(next);state=next;if(record){try{await appendDecision(root,record);state.decisionJournal.status='RECORDED'}catch{state.decisionJournal.status='WRITE_FAILED';console.error('Decision journal append failed; inspect data/decisions')}}});
   void universe.tick().then(()=>freeResearch.tick(universe.context(state))).catch(()=>{});
   if(Date.now()-aiAt>1800000){aiAt=Date.now();const note=await aiCommentary(state);if(note)await transaction(async()=>{const next={...state,commentary:note};await save(next);state=next})}
- }catch{await transaction(async()=>{state={...state,paused:true,feed:{status:'PAUSED',reason:'Persistence or engine error; investigate before resuming'}};await save(state).catch(()=>{})})}finally{busy=false}
+ }catch(e){console.error('Alpaca tick failed:',e?.name??'Error',e?.code??'');await transaction(async()=>{state={...state,paused:true,feed:{status:'PAUSED',reason:'Persistence or engine error; investigate before resuming'}};await save(state).catch(()=>{})})}finally{busy=false}
 }
 const send=(res,status,body)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(body))};
 const origin=new Set(['http://127.0.0.1:'+port,'http://localhost:'+port]);
