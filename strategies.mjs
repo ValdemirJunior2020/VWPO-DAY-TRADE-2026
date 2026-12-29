@@ -18,8 +18,8 @@ export function indicators(row,now){
  const or=today.slice(0,6),ib=today.slice(0,12),resistance=Math.max(...prior.map(x=>x.high)),support=Math.min(...prior.map(x=>x.low));
  return {vwap,sigma,e9,e21,macd:e12-e26,rsi,atr,relVolume,support,resistance,openingHigh:or.length===6?Math.max(...or.map(x=>x.high)):null,openingLow:or.length===6?Math.min(...or.map(x=>x.low)):null,initialHigh:ib.length===12?Math.max(...ib.map(x=>x.high)):null,initialLow:ib.length===12?Math.min(...ib.map(x=>x.low)):null,last,prev,bars:today.length,spread:row.spread};
 }
-export function analyze(row,now,marketTrend=null){
- const m=indicators(row,now),notReady=!m||!fresh(row,now);
+export function analyze(row,now,marketTrend=null,allowed){
+ const m=indicators(row,now),notReady=!m||!fresh(row,now,allowed);
  if(notReady)return {symbol:row.symbol,qualified:false,score:0,reason:'Waiting for fresh quote and continuous opening-to-current completed bars',metrics:m,strategies:[]};
  const {last:l,prev:p,vwap:v,sigma:s,e9,e21,atr,relVolume,openingHigh,resistance,rsi}=m,up=e9>e21,green=l.close>l.open,above=l.close>v;
  const candidates=[
@@ -36,3 +36,4 @@ export function analyze(row,now,marketTrend=null){
  const score=top?Math.min(100,top.score+Math.min(8,Math.round(relVolume*2))):0;
  return {symbol:row.symbol,qualified:Boolean(top)&&!blocks.length,score,reason:blocks.length?blocks.join(' · '):top?.reason||'No setup confirmed',strategy:top?.name||null,strategies:candidates,metrics:m};
 }
+
