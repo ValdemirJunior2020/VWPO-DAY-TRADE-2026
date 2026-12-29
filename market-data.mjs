@@ -11,8 +11,8 @@ export function validateBars(raw,now){
   }
   return [...map.values()].sort((a,b)=>a.time-b.time).slice(-400);
 }
-export function fresh(row,now){
-  return !!row&&SYMBOLS.includes(row.symbol)&&finite(row.time)&&row.time<=now&&now-row.time<=MAX_AGE&&[row.price,row.bid,row.ask].every(p=>finite(p)&&p>=5)&&row.ask>row.bid&&row.ask>=row.price*.95&&row.bid<=row.price*1.05&&((row.ask-row.bid)/((row.ask+row.bid)/2))<=.003;
+export function fresh(row,now,allowed=SYMBOLS){
+  return !!row&&allowed.includes(row.symbol)&&finite(row.time)&&row.time<=now&&now-row.time<=MAX_AGE&&[row.price,row.bid,row.ask].every(p=>finite(p)&&p>=5)&&row.ask>row.bid&&row.ask>=row.price*.95&&row.bid<=row.price*1.05&&((row.ask-row.bid)/((row.ask+row.bid)/2))<=.003;
 }
 async function json(url,{headers={},fetcher=fetch}={}){
   const r=await fetcher(url,{method:'GET',headers,redirect:'error',cache:'no-store',signal:AbortSignal.timeout(10000)});
@@ -34,7 +34,9 @@ export async function lionSnapshot(now=Date.now(),fetcher=fetch){
   return {source:'Lion monitor',kind:'MODELED_SPREAD',status:rows.length?'CONNECTED':'WAITING',reason:rows.length?'Read-only validated monitor; bid/ask modeled, not broker fills':'No fresh eligible quotes',rows};
 }
 const PAPER='https://paper-api.alpaca.markets',DATA='https://data.alpaca.markets';
-export async function alpacaSnapshot(now=Date.now(),env=process.env,fetcher=fetch){
+export async function alpacaSnapshot(now=Date.now(),env=process.env,fetcher=fetch,requested=SYMBOLS){
+  const allowed=[...new Set(requested)].filter(s=>typeof s==='string'&&/^[A-Z][A-Z0-9.-]{0,11}$/.test(s)&&!s.includes('..'));
+  if(!allowed.length||allowed.length>40)throw Error('Invalid bounded quote batch');
   const key=env.VWPO_ALPACA_KEY,secret=env.VWPO_ALPACA_SECRET;
   if(!key||!secret)return {source:'Alpaca paper',kind:'READ_ONLY',status:'NOT_CONFIGURED',reason:'Configure separate Alpaca paper keys',rows:[]};
   const feed=env.VWPO_ALPACA_FEED==='sip'?'sip':'iex';
@@ -44,18 +46,18 @@ export async function alpacaSnapshot(now=Date.now(),env=process.env,fetcher=fetc
   const [account,clock]=await Promise.all([req(PAPER+'/v2/account'),req(PAPER+'/v2/clock')]);
   if(account.status!=='ACTIVE'||account.trading_blocked||!account.id)return {source:'Alpaca paper',kind:'READ_ONLY',status:'BLOCKED',reason:'Paper account unavailable',rows:[]};
   if(!clock.is_open||!session(now).open)return {source:'Alpaca paper · '+feed,kind:'READ_ONLY',status:'CLOSED',reason:'Paper account verified; market closed',rows:[]};
-  const symbols=SYMBOLS.join(','),start=new Date(now-4*86400000).toISOString();
+  const symbols=allowed.join(','),start=new Date(now-4*86400000).toISOString();
   const q=new URLSearchParams({symbols,feed});
   const b=new URLSearchParams({symbols,feed,timeframe:'5Min',start,end:new Date(now).toISOString(),adjustment:'raw',limit:'10000',sort:'asc'});
   const [quotes,first]=await Promise.all([req(DATA+'/v2/stocks/quotes/latest?'+q),req(DATA+'/v2/stocks/bars?'+b)]);
   const all={...first.bars};let token=first.next_page_token,pages=1;
   while(token&&pages<5){b.set('page_token',token);const page=await req(DATA+'/v2/stocks/bars?'+b);for(const [k,v] of Object.entries(page.bars||{}))all[k]=[...(all[k]||[]),...v];token=page.next_page_token;pages++}
   const rows=[];
-  for(const symbol of SYMBOLS){
+  for(const symbol of allowed){
     const z=quotes.quotes?.[symbol];if(!z)continue;
     const bid=Number(z.bp),ask=Number(z.ap),price=(bid+ask)/2;
-    const row={symbol,time:Date.parse(z.t),bid,ask,price,spread:(ask-bid)/price,quoteKind:'ALPACA_'+feed.toUpperCase(),bars:validateBars((all[symbol]||[]).map(x=>({time:Date.parse(x.t),open:x.o,high:x.h,low:x.l,close:x.c,volume:x.v})),now)};
-    if(fresh(row,now))rows.push(row);
+    const row={symbol,time:Date.parse(z.t),bid,ask,price,spread:(ask-bid)/price,quoteKind:'ALPACA_'+feed.toUpperCase(),bars:validateBars((token?[]:all[symbol]||[]).map(x=>({time:Date.parse(x.t),open:x.o,high:x.h,low:x.l,close:x.c,volume:x.v})),now)};
+    if(fresh(row,now,allowed))rows.push(row);
   }
   return {source:'Alpaca paper · '+feed,kind:'ACTUAL_QUOTES_SIMULATED_FILLS',status:rows.length?'CONNECTED':'WAITING',reason:rows.length?'Paper account verified; actual '+feed.toUpperCase()+' quotes; local simulated fills':'No fresh eligible quotes',rows};
 }
@@ -63,3 +65,4 @@ export async function snapshot(now=Date.now(),env=process.env,fetcher=fetch){
   try{return env.VWPO_DATA_SOURCE==='alpaca'?await alpacaSnapshot(now,env,fetcher):await lionSnapshot(now,fetcher)}
   catch(e){return {source:env.VWPO_DATA_SOURCE==='alpaca'?'Alpaca paper':'Lion monitor',kind:'READ_ONLY',status:'UNAVAILABLE',reason:/^HTTP \d+$/.test(e.message)?e.message:'Data service unavailable; retry scheduled',rows:[]}}
 }
+
