@@ -6,6 +6,14 @@ export const INITIAL=500, MODEL_SLIPPAGE=.0005, COST=.01;
 const round=n=>Math.round(n*100)/100, qtyFloor=n=>Math.floor(n*1e6)/1e6;
 function account(id){return {id,initial:INITIAL,cash:INITIAL,unsettled:[],positions:[],trades:[],marks:{},daily:[],high:INITIAL,drawdown:0,entries:{},equity:INITIAL,realized:0,lastAction:'Waiting for qualified data',lastSignal:null,entryBars:{}}}
 export function newState(){return {version:1,paused:false,createdAt:new Date().toISOString(),lastTick:null,session:null,feed:{status:'WAITING',reason:'Awaiting first scan'},watchlist:[],charts:{},accounts:[account('carryover'),account('intraday')],events:[],research:{status:'WAITING',agents:[]},baseline:null}}
+export const BROAD_IDS=['broad-carryover','broad-intraday'];
+export const isBroad=a=>BROAD_IDS.includes(a.id);
+export function enableBroad(state){
+ const s=structuredClone(state);
+ for(const id of BROAD_IDS)if(!s.accounts.some(a=>a.id===id))s.accounts.push(account(id));
+ return s;
+}
+export function broadConfig(cfg){return {...cfg,maxPosition:Math.min(125,cfg.maxPosition),maxDailyEntries:4,maxPositions:3}}
 function event(s,now,kind,detail){s.events.push({time:new Date(now).toISOString(),kind,detail});if(s.events.length>2000)s.events.splice(0,s.events.length-2000)}
 export function release(a,date){const due=a.unsettled.filter(x=>x.date!==null&&x.date<=date);a.cash=round(a.cash+due.reduce((n,x)=>n+x.amount,0));a.unsettled=a.unsettled.filter(x=>x.date===null||x.date>date)}
 export function equity(a){return round(a.cash+a.unsettled.reduce((s,x)=>s+x.amount,0)+a.positions.reduce((s,p)=>s+p.qty*(a.marks[p.symbol]?.bid??p.entry)*(1-MODEL_SLIPPAGE)-COST,0))}
@@ -16,7 +24,7 @@ export function summary(a,now=Date.now()){
 }
 function mark(a,row){if(!a.marks[row.symbol]||row.time>a.marks[row.symbol].time)a.marks[row.symbol]={bid:row.bid,time:row.time}}
 function buy(a,c,row,now,ss,config){
- a.entryBars??={};const signalBar=c.metrics.last.time;if(a.positions.length||a.entries[ss.date]>=config.maxDailyEntries||a.cash<=1||a.entryBars[row.symbol]>=signalBar)return false;
+ a.entryBars??={};const signalBar=c.metrics.last.time;if(a.positions.length>=(config.maxPositions??1)||a.positions.some(p=>p.symbol===row.symbol)||a.entries[ss.date]>=config.maxDailyEntries||a.cash<=1||a.entryBars[row.symbol]>=signalBar)return false;
  const price=row.ask*(1+MODEL_SLIPPAGE),max=Math.min(config.maxPosition,a.cash),qty=qtyFloor((max-COST)/price);
  if(!(qty>0)||qty*price<1)return false;
  const cost=Math.ceil((qty*price+COST)*100-1e-8)/100;
@@ -24,8 +32,8 @@ function buy(a,c,row,now,ss,config){
  a.cash=round(a.cash-cost);a.positions.push({id:randomUUID(),symbol:row.symbol,qty,entry:price,cost,openedAt:now,openedDate:ss.date,strategy:c.strategy,stop:Math.max(.01,price-c.metrics.atr*1.5),targetNet:config.targetNet,quoteKind:row.quoteKind,bestNet:null,lastObserved:row.time});
  a.entries[ss.date]=(a.entries[ss.date]||0)+1;a.entryBars[row.symbol]=signalBar;a.lastAction='Simulated BUY '+row.symbol+' · '+c.strategy;a.lastSignal=c.strategy;return true;
 }
-function checkExit(a,p,row,now,ss,config){
- if(!row||!fresh(row,now)||row.time<=p.lastObserved)return null;
+function checkExit(a,p,row,now,ss,config,allowed){
+ if(!row||!fresh(row,now,allowed)||row.time<=p.lastObserved)return null;
  p.lastObserved=row.time;
  const proceeds=Math.floor((p.qty*row.bid*(1-MODEL_SLIPPAGE)-COST)*100+1e-8)/100,net=round(proceeds-p.cost);
  p.bestNet=Math.max(p.bestNet??-Infinity,net);
@@ -33,7 +41,7 @@ function checkExit(a,p,row,now,ss,config){
  if(config.trailing){
     if(net>=p.targetNet&&p.bestNet>=p.targetNet&&net<=Math.max(p.targetNet,p.bestNet*.7))reason='Trailing profit';
  }else if(net>=p.targetNet)reason='Net profit target';
- if(a.id==='intraday'&&!reason){if(ss.date!==p.openedDate)reason='Unresolved close from prior session';else if(ss.minute>=ss.closeMinute-5)reason='Intraday session close';else if(row.bid<=p.stop)reason='Intraday ATR stop'}
+ if(a.id.endsWith('intraday')&&!reason){if(ss.date!==p.openedDate)reason='Unresolved close from prior session';else if(ss.minute>=ss.closeMinute-5)reason='Intraday session close';else if(row.bid<=p.stop)reason='Intraday ATR stop'}
  if(!reason)return null;
  const settlement=nextSettlement(ss.date);
  const trade={id:p.id,symbol:p.symbol,qty:p.qty,entry:p.entry,exit:row.bid*(1-MODEL_SLIPPAGE),cost:p.cost,proceeds,net,strategy:p.strategy,openedAt:p.openedAt,closedAt:now,reason,settlement,fillType:'LOCAL_SIMULATION',quoteKind:row.quoteKind};
@@ -51,21 +59,44 @@ export function step(state,feed,now=Date.now(),cfg=config()){
  for(const r of rows){const old=s.charts[r.symbol]?.bars??[];r.bars=validateBars([...old,...r.bars],now);s.charts[r.symbol]={symbol:r.symbol,price:r.price,time:r.time,quoteKind:r.quoteKind,bars:r.bars}}
  const bench=rows.find(r=>r.symbol==='VOO')||rows.find(r=>r.symbol==='SPY'),bm=bench?indicators(bench,now):null;
  const trend=bm?(bm.e9>=bm.e21?'UP':'DOWN'):null;
- const candidates=rows.map(r=>analyze(r,now,trend)).map(c=>{
+ const qualify=(input,allowed)=>input.map(r=>analyze(r,now,trend,allowed)).map(c=>{
    if(Array.isArray(cfg.enabledStrategies)&&!cfg.enabledStrategies.includes(c.strategy)){const next=c.strategies.filter(x=>x.qualified&&cfg.enabledStrategies.includes(x.name)).sort((a,b)=>b.score-a.score)[0];return {...c,qualified:c.qualified&&!!next,strategy:next?.name??null,score:next?.score??0,reason:next?.reason??'Strategy disabled'}}return c
  }).sort((a,b)=>Number(b.qualified)-Number(a.qualified)||b.score-a.score);
+ const candidates=qualify(rows,SYMBOLS);
  s.watchlist=SYMBOLS.map(symbol=>{const c=candidates.find(x=>x.symbol===symbol);const r=rows.find(x=>x.symbol===symbol);return c?{...c,price:r.price,time:r.time}:{symbol,qualified:false,score:0,reason:'No fresh eligible quote',price:null,time:null}}).sort((a,b)=>Number(b.qualified)-Number(a.qualified)||b.score-a.score);
+ const approved=Array.isArray(feed.broadSymbols)?feed.broadSymbols:[];
+ const held=[...new Set(s.accounts.filter(isBroad).flatMap(a=>a.positions.map(p=>p.symbol)))];
+ const broadAllowed=[...new Set([...approved,...held])];
+ const broadRows=(feed.broadRows||[]).filter(r=>broadAllowed.includes(r.symbol)&&r.quoteKind==='ALPACA_IEX'&&fresh(r,now,broadAllowed)&&ss.open&&session(r.time).open&&session(r.time).date===ss.date);
+ for(const r of broadRows){const old=s.charts[r.symbol]?.quoteKind==='ALPACA_IEX'?s.charts[r.symbol].bars:[];const bars=validateBars([...old,...r.bars],now);r.bars=bars;if(!rows.some(x=>x.symbol===r.symbol&&x.quoteKind!=='ALPACA_IEX'))s.charts[r.symbol]={symbol:r.symbol,price:r.price,time:r.time,quoteKind:r.quoteKind,bars}}
+ const broadCandidates=qualify(broadRows.filter(r=>approved.includes(r.symbol)),broadAllowed);
+ const audit={at:s.lastTick,approvedPool:feed.broadPoolSize??0,requested:approved.length,fresh:broadRows.length,qualified:broadCandidates.filter(c=>c.qualified).length,reason:feed.broadReason??'Broad experiment awaiting eligible data',candidates:approved.map(symbol=>{const c=broadCandidates.find(c=>c.symbol===symbol);return c?{symbol,qualified:c.qualified,score:c.score,reason:c.reason,strategy:c.strategy,price:broadRows.find(r=>r.symbol===symbol)?.price??null}:{symbol,qualified:false,score:0,reason:'No fresh eligible IEX quote',price:null}}),accounts:[]};
  for(const a of s.accounts){
-  release(a,ss.date);for(const r of rows)mark(a,r);
-  if(ss.open&&!s.paused&&feed.status==='CONNECTED'){
+  const broad=isBroad(a),acfg=broad?broadConfig(cfg):cfg,arows=broad?broadRows:rows,acandidates=broad?broadCandidates:candidates,allowed=broad?broadAllowed:SYMBOLS;
+  release(a,ss.date);for(const r of arows)mark(a,r);
+  const decisions=[];
+  if(ss.open&&!s.paused&&(broad?feed.broadStatus==='CONNECTED':feed.status==='CONNECTED')){
    let sold=false;
-   for(const p of [...a.positions]){const t=checkExit(a,p,rows.find(r=>r.symbol===p.symbol),now,ss,cfg);if(t){sold=true;event(s,now,'SELL',a.id+' '+t.symbol+' '+t.net.toFixed(2)+' USD simulated')}}
-   if(!sold&&!a.positions.length&&ss.minute<ss.closeMinute-20){const c=candidates.find(x=>x.qualified);if(c&&buy(a,c,rows.find(r=>r.symbol===c.symbol),now,ss,cfg))event(s,now,'BUY',a.id+' '+c.symbol+' · '+c.strategy)}
-  }
-  if(a.positions.length&&a.id==='intraday'&&!ss.open)a.lastAction='Unclosed intraday position: waiting for next verified session/quote; no invented fill';
+   for(const p of [...a.positions]){const t=checkExit(a,p,arows.find(r=>r.symbol===p.symbol),now,ss,acfg,allowed);if(t){sold=true;event(s,now,'SELL',a.id+' '+t.symbol+' '+t.net.toFixed(2)+' USD simulated')}}
+   for(const c of acandidates.filter(x=>x.qualified)){
+    const r=arows.find(r=>r.symbol===c.symbol);
+    let reason=sold?'Exit completed this tick':ss.minute>=ss.closeMinute-20?'Entry window closed':a.positions.length>=(acfg.maxPositions??1)?'Position limit':a.positions.some(p=>p.symbol===c.symbol)?'Already held':(a.entries[ss.date]||0)>=acfg.maxDailyEntries?'Daily entry limit':a.cash<=1?'Insufficient settled cash':(a.entryBars?.[c.symbol]??0)>=c.metrics.last.time?'Already used completed signal bar':null;
+    if(!reason){if(buy(a,c,r,now,ss,acfg)){event(s,now,'BUY',a.id+' '+c.symbol+' · '+c.strategy);reason='Simulated BUY'}else reason='Sizing or cash gate'}
+    decisions.push({symbol:c.symbol,reason});
+    // Preserve original one-entry-per-tick and candidate-selection behavior.
+    if(!broad)break;
+   }
+  }else if(broad)decisions.push({symbol:null,reason:s.paused?'Paused':!ss.open?'Market closed':'No verified feed'});
+  if(broad)audit.accounts.push({id:a.id,decisions});
+  if(a.positions.length&&a.id.endsWith('intraday')&&!ss.open)a.lastAction='Unclosed intraday position: waiting for next verified session/quote; no invented fill';
   a.equity=equity(a);a.high=Math.max(a.high,a.equity);a.drawdown=Math.max(a.drawdown,(a.high-a.equity)/a.high);
   if(ss.tradingDay)daily(a,ss.date);
  }
+ if(s.accounts.some(isBroad)){s.broadExperiment=audit;if(ss.open)s.broadAuditHistory=[...(s.broadAuditHistory??[]),audit].slice(-500)}
+ // Keep the visible watchlist bounded and include expanded candidates for chart selection.
+ s.watchlist.push(...audit.candidates.filter(c=>!SYMBOLS.includes(c.symbol)).map(c=>({...c,metrics:broadCandidates.find(x=>x.symbol===c.symbol)?.metrics,strategies:broadCandidates.find(x=>x.symbol===c.symbol)?.strategies,time:broadRows.find(r=>r.symbol===c.symbol)?.time??null})));
+ const keepCharts=new Set([...SYMBOLS,...held,...approved,...Object.keys(s.charts).sort((a,b)=>(s.charts[b].time??0)-(s.charts[a].time??0)).slice(0,160)]);
+ s.charts=Object.fromEntries(Object.entries(s.charts).filter(([key])=>keepCharts.has(key)));
  s.research={status:feed.status==='CONNECTED'?'OBSERVED':'WAITING',agents:[
   {name:'Market intelligence',status:trend??'UNAVAILABLE',detail:bm?'Benchmark EMA trend from completed bars':'Awaiting benchmark'},
   {name:'Technical analyst',status:candidates.length?'COMPLETE':'WAITING',detail:candidates.find(x=>x.qualified)?.strategy??'No qualified setup'},
@@ -75,4 +106,5 @@ export function step(state,feed,now=Date.now(),cfg=config()){
  ]};
  return s;
 }
-export function publicState(s,now=Date.now()){return {...s,accounts:s.accounts.map(a=>summary(a,now)),settings:config(),mode:'LOCAL PAPER SIMULATION · NO BROKER ORDERS'}}
+export function publicState(s,now=Date.now()){return {...s,accounts:s.accounts.map(a=>summary(a,now)),settings:{...config(),broad:broadConfig(config())},mode:'LOCAL PAPER SIMULATION · NO BROKER ORDERS'}}
+
