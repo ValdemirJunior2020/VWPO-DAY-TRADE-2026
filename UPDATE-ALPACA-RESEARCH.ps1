@@ -21,7 +21,7 @@ try {
 } finally { Pop-Location }
 $backup=Join-Path (Split-Path $Target -Parent) ("ALPACA-UPDATE-BACKUP-"+(Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Force $backup | Out-Null
-$files=@('SETUP-FREE-RESEARCH.ps1','research\worker.py','research\download_kronos.py','server.mjs','engine.mjs','adaptive.mjs','hybrid-stop.mjs','tests\hybrid-stop.test.mjs','tests\adaptive.test.mjs','market-data.mjs','strategies.mjs','tests\broad-paper.test.mjs','free-research.mjs','market-universe.mjs','index.html','src\main.tsx','src\style.css','tests\free-research.test.mjs','tests\research_worker_test.py','tests\market-universe.test.mjs','.gitignore','README.md')
+$files=@('SETUP-FREE-RESEARCH.ps1','research\worker.py','research\download_kronos.py','server.mjs','engine.mjs','adaptive.mjs','hybrid-stop.mjs','decision-journal.mjs','tests\execution-audit.test.mjs','tests\hybrid-stop.test.mjs','tests\adaptive.test.mjs','market-data.mjs','strategies.mjs','tests\broad-paper.test.mjs','free-research.mjs','market-universe.mjs','index.html','src\main.tsx','src\style.css','tests\free-research.test.mjs','tests\research_worker_test.py','tests\market-universe.test.mjs','.gitignore','README.md')
 foreach($f in $files){
   $old=Join-Path $Target $f
   if(Test-Path $old){$dest=Join-Path $backup $f;New-Item -ItemType Directory -Force (Split-Path $dest -Parent)|Out-Null;Copy-Item -LiteralPath $old -Destination $dest -Force}
