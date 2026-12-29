@@ -21,7 +21,7 @@ try {
 } finally { Pop-Location }
 $backup=Join-Path (Split-Path $Target -Parent) ("ALPACA-UPDATE-BACKUP-"+(Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Force $backup | Out-Null
-$files=@('SETUP-FREE-RESEARCH.ps1','research\worker.py','research\download_kronos.py','server.mjs','engine.mjs','market-data.mjs','strategies.mjs','tests\broad-paper.test.mjs','free-research.mjs','market-universe.mjs','index.html','src\main.tsx','src\style.css','tests\free-research.test.mjs','tests\research_worker_test.py','tests\market-universe.test.mjs','.gitignore','README.md')
+$files=@('SETUP-FREE-RESEARCH.ps1','research\worker.py','research\download_kronos.py','server.mjs','engine.mjs','adaptive.mjs','tests\adaptive.test.mjs','market-data.mjs','strategies.mjs','tests\broad-paper.test.mjs','free-research.mjs','market-universe.mjs','index.html','src\main.tsx','src\style.css','tests\free-research.test.mjs','tests\research_worker_test.py','tests\market-universe.test.mjs','.gitignore','README.md')
 foreach($f in $files){
   $old=Join-Path $Target $f
   if(Test-Path $old){$dest=Join-Path $backup $f;New-Item -ItemType Directory -Force (Split-Path $dest -Parent)|Out-Null;Copy-Item -LiteralPath $old -Destination $dest -Force}
@@ -60,4 +60,5 @@ if(!$SkipPython){
 Start-Process -FilePath (Join-Path $Target 'START-VWPO.bat') -WorkingDirectory $Target
 Write-Host "Alpaca Research update applied; backups: $backup"
 Write-Host 'Lion was not modified or stopped. Open http://127.0.0.1:8796/ and select AI research.'
+
 
