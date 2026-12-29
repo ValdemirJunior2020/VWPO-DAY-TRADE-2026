@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {session,nextSettlement} from './calendar.mjs';
-import {SYMBOLS,fresh,validateBars} from './market-data.mjs';
+import {SYMBOLS,fresh,validateBars,usableForExit} from './market-data.mjs';
 import {analyze,analyzeBroad,BROAD_ENTRY_POLICY,indicators,rollingEvidence} from './strategies.mjs';
 import {ADAPTIVE_ID,ADAPTIVE_POLICY,analyzeAdaptive,replayReport} from './adaptive.mjs';
 import {HYBRID_ID,HYBRID_RULES,hybridPlan,updateHybridProtection,pairedReport} from './hybrid-stop.mjs';
@@ -44,7 +44,9 @@ function buy(a,c,row,now,ss,config){
  a.entries[ss.date]=(a.entries[ss.date]||0)+1;a.entryBars[row.symbol]=signalBar;a.lastAction='Simulated BUY '+row.symbol+' · '+c.strategy;a.lastSignal=c.strategy;return true;
 }
 function checkExit(a,p,row,now,ss,config,allowed){
- if(!row||!fresh(row,now,allowed)||row.time<=p.lastObserved)return null;
+ const normal=fresh(row,now,allowed)&&!row?.exitOnlyReason;
+ const degraded=a.id.endsWith('intraday')&&usableForExit(row,now,allowed)&&(!isBroad(a)||row.quoteKind==='ALPACA_IEX');
+ if(!row||(!normal&&!degraded)||row.time<=p.lastObserved)return null;
  p.lastObserved=row.time;
  const proceeds=Math.floor((p.qty*row.bid*(1-MODEL_SLIPPAGE)-COST)*100+1e-8)/100,net=round(proceeds-p.cost);
  p.bestNet=Math.max(p.bestNet??-Infinity,net);
@@ -57,7 +59,7 @@ function checkExit(a,p,row,now,ss,config,allowed){
  if(a.id.endsWith('intraday')&&!reason){if(ss.date!==p.openedDate)reason='Unresolved close from prior session';else if(ss.minute>=ss.closeMinute-5)reason='Intraday session close';else if(row.bid<=p.stop)reason=hybrid?(p.breakEvenActivated?'Hybrid break-even stop':'Hybrid ATR structure stop'):'Intraday ATR stop';else if(hybrid&&now-p.openedAt>=HYBRID_RULES.maxHoldingMs)reason='Hybrid 45-minute time exit';else if(a.id===ADAPTIVE_ID&&now-p.openedAt>=75*60000)reason='V4 time exit'}
  if(!reason)return null;
  const settlement=nextSettlement(ss.date);
- const trade={id:p.id,symbol:p.symbol,qty:p.qty,entry:p.entry,exit:row.bid*(1-MODEL_SLIPPAGE),cost:p.cost,proceeds,net,strategy:p.strategy,openedAt:p.openedAt,closedAt:now,reason,settlement,fillType:'LOCAL_SIMULATION',...(p.entryEvidence?{entryEvidence:p.entryEvidence}:{}),quoteKind:row.quoteKind,...(hybrid?{hybridRisk:p.hybridRisk,finalStop:p.stop,breakEvenActivated:p.breakEvenActivated}:{})};
+ const trade={id:p.id,symbol:p.symbol,qty:p.qty,entry:p.entry,exit:row.bid*(1-MODEL_SLIPPAGE),cost:p.cost,proceeds,net,strategy:p.strategy,openedAt:p.openedAt,closedAt:now,reason,settlement,fillType:'LOCAL_SIMULATION',...(!normal?{exitOnly:true,exitOnlyReason:row.exitOnlyReason??'ENTRY_SPREAD_OR_PRICE_GATE'}:{}),...(p.entryEvidence?{entryEvidence:p.entryEvidence}:{}),quoteKind:row.quoteKind,...(hybrid?{hybridRisk:p.hybridRisk,finalStop:p.stop,breakEvenActivated:p.breakEvenActivated}:{})};
  a.trades.push(trade);a.realized=round(a.realized+net);a.unsettled.push({date:settlement,amount:proceeds});a.positions=a.positions.filter(x=>x.id!==p.id);a.lastAction='Simulated SELL '+p.symbol+' · '+reason;return trade;
 }
 export function config(env=process.env){
@@ -67,7 +69,7 @@ export function config(env=process.env){
 function daily(a,date){const row={date,equity:a.equity,realized:a.realized};if(a.daily.at(-1)?.date===date)a.daily[a.daily.length-1]=row;else a.daily.push(row)}
 export function step(state,feed,now=Date.now(),cfg=config()){
  const s=structuredClone(state),ss=session(now);s.session=ss;s.lastTick=new Date(now).toISOString();
- s.feed={source:feed.source,kind:feed.kind,status:feed.status,reason:feed.reason,rows:feed.rows?.length??0};
+ s.feed={source:feed.source,kind:feed.kind,status:feed.status,reason:feed.reason,rows:feed.rows?.length??0,exitOnlyQuotes:feed.exitRows?.length??0,historyStatus:feed.historyStatus??null};
  const rows=(feed.rows||[]).filter(r=>SYMBOLS.includes(r.symbol)&&fresh(r,now)&&ss.open);
  for(const r of rows){const old=s.charts[r.symbol]?.bars??[];r.bars=validateBars([...old,...r.bars],now);s.charts[r.symbol]={symbol:r.symbol,price:r.price,time:r.time,quoteKind:r.quoteKind,bars:r.bars}}
  const bench=rows.find(r=>r.symbol==='VOO')||rows.find(r=>r.symbol==='SPY'),bm=bench?indicators(bench,now):null;
@@ -87,20 +89,31 @@ export function step(state,feed,now=Date.now(),cfg=config()){
  const broadCandidates=qualify(broadRows.filter(r=>approved.includes(r.symbol)),[...new Set([...broadAllowed,...SYMBOLS])],true,broadBench);
  const hybridEnabled=s.accounts.some(a=>a.id===HYBRID_ID),adaptiveEnabled=s.accounts.some(a=>a.id===ADAPTIVE_ID)||hybridEnabled;
  const adaptiveCandidates=adaptiveEnabled?broadRows.filter(r=>approved.includes(r.symbol)).map(r=>analyzeAdaptive(r,broadBench,now,broadAllowed)).sort((a,b)=>Number(b.qualified)-Number(a.qualified)||b.score-a.score):[];
- if(adaptiveEnabled){s.adaptiveExperiment={policy:ADAPTIVE_POLICY,at:s.lastTick,qualified:adaptiveCandidates.filter(c=>c.qualified).length,candidates:adaptiveCandidates.map(c=>({symbol:c.symbol,qualified:c.qualified,score:c.score,reason:c.reason})),decisions:[]};if(ss.open&&(!s.adaptiveReplay?.at||now-Date.parse(s.adaptiveReplay.at)>=15*60000)){s.adaptiveReplay={...replayReport(s.charts,now),at:s.lastTick}}}
+ if(adaptiveEnabled){s.adaptiveExperiment={policy:ADAPTIVE_POLICY,at:s.lastTick,qualified:adaptiveCandidates.filter(c=>c.qualified).length,candidates:approved.map(symbol=>{const c=adaptiveCandidates.find(x=>x.symbol===symbol);return c?{symbol,qualified:c.qualified,score:c.score,reason:c.reason}:{symbol,qualified:false,score:0,reason:'No eligible IEX entry quote'};}),decisions:[]};if(ss.open&&(!s.adaptiveReplay?.at||now-Date.parse(s.adaptiveReplay.at)>=15*60000)){s.adaptiveReplay={...replayReport(s.charts,now),at:s.lastTick}}}
  if(hybridEnabled){s.hybridExperiment={policy:HYBRID_RULES.policy,at:s.lastTick,rules:HYBRID_RULES,qualified:adaptiveCandidates.filter(c=>c.qualified).length,decisions:[]};if(ss.open&&(!s.hybridReplay?.at||now-Date.parse(s.hybridReplay.at)>=15*60000))s.hybridReplay=pairedReport(s.charts,now);}
- const audit={policy:BROAD_ENTRY_POLICY,at:s.lastTick,approvedPool:feed.broadPoolSize??0,requested:approved.length,fresh:broadRows.length,qualified:broadCandidates.filter(c=>c.qualified).length,reason:feed.broadReason??'Broad experiment awaiting eligible data',candidates:approved.map(symbol=>{const c=broadCandidates.find(c=>c.symbol===symbol);return c?{symbol,qualified:c.qualified,score:c.score,reason:c.reason,strategy:c.strategy,entryEvidence:c.entryEvidence,price:broadRows.find(r=>r.symbol===symbol)?.price??null}:{symbol,qualified:false,score:0,reason:'No fresh eligible IEX quote',price:null}}),accounts:[]};
+ const audit={policy:BROAD_ENTRY_POLICY,at:s.lastTick,approvedPool:feed.broadPoolSize??0,requested:approved.length,fresh:broadRows.length,exitOnlyQuotes:feed.broadExitRows?.length??0,qualified:broadCandidates.filter(c=>c.qualified).length,reason:feed.broadReason??'Broad experiment awaiting eligible data',candidates:approved.map(symbol=>{const c=broadCandidates.find(c=>c.symbol===symbol);return c?{symbol,qualified:c.qualified,score:c.score,reason:c.reason,strategy:c.strategy,entryEvidence:c.entryEvidence,price:broadRows.find(r=>r.symbol===symbol)?.price??null}:{symbol,qualified:false,score:0,reason:'No fresh eligible IEX quote',price:null}}),accounts:[]};
  for(const a of s.accounts){
   const hybrid=a.id===HYBRID_ID,adaptive=a.id===ADAPTIVE_ID,broad=isBroad(a),acfg=(adaptive||hybrid)?{...broadConfig(cfg),maxPositions:2,maxDailyEntries:4,trailing:false}:broad?broadConfig(cfg):cfg,arows=broad?broadRows:rows,acandidates=(adaptive||hybrid)?adaptiveCandidates:broad?broadCandidates:candidates,allowed=broad?broadAllowed:SYMBOLS;
   if(hybrid&&ss.tradingDay&&a.hybridDaily?.date!==ss.date)a.hybridDaily={date:ss.date,baseline:equity(a),halted:false};
   release(a,ss.date);for(const r of arows)mark(a,r);
+  // Keep held symbols priced by the latest valid actual bid even when
+  // the quote fails entry requirements. No quote from another feed.
+  const exitCandidates=(broad?[...(feed.broadExitRows||[]),...(feed.broadRows||[])]:[...(feed.exitRows||[]),...(feed.rows||[])]).filter(r=>a.positions.some(p=>p.symbol===r.symbol)&&usableForExit(r,now,allowed)&&(!broad||r.quoteKind==='ALPACA_IEX'));
+  for(const r of exitCandidates)mark(a,r);
   const updateHalt=()=>{if(hybrid&&ss.open&&a.hybridDaily){a.hybridDaily.net=round(equity(a)-a.hybridDaily.baseline);if(a.hybridDaily.net<=-HYBRID_RULES.dailyLoss)a.hybridDaily.halted=true;acfg.hybridHalt=a.hybridDaily.halted;}};
   updateHalt();
   const decisions=[];
-  if(ss.open&&!s.paused&&(broad?feed.broadStatus==='CONNECTED':feed.status==='CONNECTED')){
-   let sold=false;
-   for(const p of [...a.positions]){const t=checkExit(a,p,arows.find(r=>r.symbol===p.symbol),now,ss,acfg,allowed);if(t){sold=true;event(s,now,'SELL',a.id+' '+t.symbol+' '+t.net.toFixed(2)+' USD simulated')}}
+  let sold=false;
+  if(ss.open&&!s.paused){
+   for(const p of [...a.positions]){
+    const normal=arows.find(r=>r.symbol===p.symbol);
+    const degraded=a.id.endsWith('intraday')?exitCandidates.filter(r=>r.symbol===p.symbol).sort((x,y)=>y.time-x.time)[0]:null;
+    const r=degraded&&(!normal||degraded.time>normal.time)?degraded:normal;
+    const t=checkExit(a,p,r,now,ss,acfg,allowed);if(t){sold=true;event(s,now,'SELL',a.id+' '+t.symbol+' '+t.net.toFixed(2)+' USD simulated'+(t.exitOnly?' · exit-only bid':''))}
+   }
    updateHalt();
+  }
+  if(ss.open&&!s.paused&&(broad?feed.broadStatus==='CONNECTED':feed.status==='CONNECTED')){
    for(const c of acandidates.filter(x=>x.qualified)){
     const r=arows.find(r=>r.symbol===c.symbol);
     let reason=hybrid&&a.hybridDaily?.halted?'Hybrid daily loss halt':hybrid&&a.positions.some(p=>!arows.some(x=>x.symbol===p.symbol))?'Hybrid held quote unavailable':(adaptive||hybrid)&&a.trades.some(t=>t.symbol===c.symbol&&now-t.closedAt<30*60000)?'Adaptive re-entry cooldown':sold?'Exit completed this tick':ss.minute>=ss.closeMinute-20?'Entry window closed':a.positions.length>=(acfg.maxPositions??1)?'Position limit':a.positions.some(p=>p.symbol===c.symbol)?'Already held':(a.entries[ss.date]||0)>=acfg.maxDailyEntries?'Daily entry limit':a.cash<=1?'Insufficient settled cash':(a.entryBars?.[c.symbol]??0)>=c.metrics.last.time?'Already used completed signal bar':null;
