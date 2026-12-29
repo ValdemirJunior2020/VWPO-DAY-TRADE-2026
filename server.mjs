@@ -2,9 +2,9 @@ import http from 'node:http';
 import {mkdir,readFile,writeFile,rename,open,unlink,stat} from 'node:fs/promises';
 import {join,resolve,extname} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {snapshot} from './market-data.mjs';
+import {snapshot,alpacaSnapshot,SYMBOLS} from './market-data.mjs';
 import {session} from './calendar.mjs';
-import {newState,step,publicState} from './engine.mjs';
+import {newState,step,publicState,enableBroad,isBroad,BROAD_IDS} from './engine.mjs';
 import {createFreeResearch} from './free-research.mjs';
 import {createMarketUniverse} from './market-universe.mjs';
 const root=fileURLToPath(new URL('.',import.meta.url)),dist=join(root,'dist');
@@ -22,15 +22,16 @@ try{lockHandle=await open(lock,'wx')}catch(e){
 }
 await lockHandle.writeFile(String(process.pid));await lockHandle.close();
 let state;
-try{state=JSON.parse(await readFile(file,'utf8'));if(state.version!==1||state.accounts?.length!==2||!Array.isArray(state.events)||!state.accounts.every(a=>a.initial===500&&Number.isFinite(a.cash)&&Array.isArray(a.positions)&&Array.isArray(a.unsettled)&&Array.isArray(a.trades)))throw Error('Invalid research state')}
+try{state=JSON.parse(await readFile(file,'utf8'));if(state.version!==1||![2,4].includes(state.accounts?.length)||new Set(state.accounts.map(a=>a.id)).size!==state.accounts.length||!['carryover','intraday',...(state.accounts.length===4?BROAD_IDS:[])].every(id=>state.accounts.some(a=>a.id===id))||!Array.isArray(state.events)||!state.accounts.every(a=>a.initial===500&&Number.isFinite(a.cash)&&Array.isArray(a.positions)&&Array.isArray(a.unsettled)&&Array.isArray(a.trades)))throw Error('Invalid research state')}
 catch(e){if(e.code!=='ENOENT'){await unlink(lock);throw Error('Research state cannot be read; preserve it and investigate')}state=newState()}
 const save=async s=>{const tmp=file+'.tmp';await writeFile(tmp,JSON.stringify(s,null,2),{mode:0o600});await rename(tmp,file)};
+state=enableBroad(state);
 await save(state);
 const freeResearch=createFreeResearch(root);
 await freeResearch.init().catch(()=>{});
 const universe=createMarketUniverse(root);
 await universe.init().catch(()=>{});
-const exportedState=(full=false)=>({...publicState(state),freeResearch:freeResearch.report(full),universeResearch:universe.report(full)});
+const exportedState=(full=false)=>({...publicState(full?state:{...state,broadAuditHistory:undefined}),freeResearch:freeResearch.report(full),universeResearch:universe.report(full)});
 let serial=Promise.resolve(),busy=false,shutting=false;
 function transaction(fn){const p=serial.then(fn);serial=p.catch(()=>{});return p}
 async function baseline(){
@@ -56,12 +57,29 @@ async function aiCommentary(s){
  const model=process.env.VWPO_OLLAMA_MODEL||'qwen3.5:9b';
  try{const r=await fetch('http://127.0.0.1:11434/api/generate',{method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(20000),body:JSON.stringify({model,stream:false,think:false,options:{num_ctx:8192,temperature:0,num_predict:120},prompt:'Summarize only supplied research evidence; no recommendations, new facts, prices or orders. Unverified interpretation: '+JSON.stringify(rows)})});if(!r.ok)return null;const v=await r.json();return {model,text:String(v.response||'').slice(0,1200),at:new Date().toISOString()}}catch{return null}
 }
-let aiAt=0;
+let aiAt=0,priorityCursor=0,broadCursor=0;
+function rotate(pool,cursor,limit){return pool.length?Array.from({length:Math.min(pool.length,limit)},(_,i)=>pool[(cursor+i)%pool.length]):[]}
+async function expandedFeed(feed,now){
+ if(process.env.VWPO_DATA_SOURCE!=='alpaca'||!session(now).open||!['CONNECTED','WAITING'].includes(feed.status))return {...feed,broadStatus:'WAITING',broadReason:'Requires verified regular-session Alpaca IEX feed'};
+ const pool=universe.paperUniverse();
+ const priorities=pool.priority.filter(x=>!SYMBOLS.includes(x));
+ const approved=[...new Set([...pool.priority.filter(x=>SYMBOLS.includes(x)),...rotate(priorities,priorityCursor,12),...rotate(pool.broad,broadCursor,4)])];
+ priorityCursor+=12;broadCursor+=4;
+ const held=[...new Set(state.accounts.filter(isBroad).flatMap(a=>a.positions.map(p=>p.symbol)))];
+ const requested=[...new Set([...approved,...held])];
+ const baseRows=feed.rows.filter(r=>requested.includes(r.symbol)&&r.quoteKind==='ALPACA_IEX');
+ const extra=requested.filter(x=>!baseRows.some(r=>r.symbol===x));
+ let more=[];
+ let reason='Rotating priority and liquidity-screened IEX candidates; held symbols always requested';
+ if(extra.length){try{const result=await alpacaSnapshot(now,{...process.env,VWPO_ALPACA_FEED:'iex'},fetch,extra);if(result.status==='CONNECTED')more=result.rows;else reason=result.reason}catch{reason='Expanded IEX request unavailable; existing verified quotes only'}}
+ const broadRows=[...baseRows,...more];
+ return {...feed,broadSymbols:approved,broadRows,broadStatus:broadRows.length?'CONNECTED':'WAITING',broadPoolSize:pool.priority.length+pool.broad.length,broadReason:reason};
+}
 async function tick(){
  if(busy||shutting)return;busy=true;
  try{
   const now=Date.now(),ss=session(now),feed=ss.open?await snapshot(now):{source:process.env.VWPO_DATA_SOURCE==='alpaca'?'Alpaca paper':'Lion monitor',kind:'READ_ONLY',status:'CLOSED',reason:ss.verified?'Regular market closed · monitoring resumes automatically':'Calendar unverified',rows:[]};
-  const [base,evidence]=await Promise.all([baseline(),lionEvidence()]);await transaction(async()=>{const next=step(state,feed,Date.now());next.baseline=base??state.baseline;next.externalEvidence=evidence??state.externalEvidence??null;const item=next.research.agents.find(a=>a.name==='Fundamental & news');if(item&&evidence){item.status=evidence.sources.length?'DATED EVIDENCE':'NO DATA';item.detail=evidence.ticker+' · '+evidence.sources.length+' source records, context only'}await save(next);state=next});
+  const [base,evidence,expanded]=await Promise.all([baseline(),lionEvidence(),expandedFeed(feed,now)]);await transaction(async()=>{const next=step(state,expanded,Date.now());next.baseline=base??state.baseline;next.externalEvidence=evidence??state.externalEvidence??null;const item=next.research.agents.find(a=>a.name==='Fundamental & news');if(item&&evidence){item.status=evidence.sources.length?'DATED EVIDENCE':'NO DATA';item.detail=evidence.ticker+' · '+evidence.sources.length+' source records, context only'}await save(next);state=next});
   void universe.tick().then(()=>freeResearch.tick(universe.context(state))).catch(()=>{});
   if(Date.now()-aiAt>1800000){aiAt=Date.now();const note=await aiCommentary(state);if(note)await transaction(async()=>{const next={...state,commentary:note};await save(next);state=next})}
  }catch{await transaction(async()=>{state={...state,paused:true,feed:{status:'PAUSED',reason:'Persistence or engine error; investigate before resuming'}};await save(state).catch(()=>{})})}finally{busy=false}
@@ -93,3 +111,4 @@ server.listen(port,'127.0.0.1',()=>{console.log('Alpaca Research: http://127.0.0
 const timer=setInterval(tick,60000);
 async function stop(){if(shutting)return;shutting=true;clearInterval(timer);server.close();freeResearch.stop();universe.stop();await serial;await unlink(lock).catch(()=>{});process.exit(0)}
 process.on('SIGINT',stop);process.on('SIGTERM',stop);
+
