@@ -116,6 +116,16 @@ export function createMarketUniverse(root,{clock=Date.now,env=process.env,fetche
    const markDated=r=>({...r,status:r.status==='FRESH'&&(!session(now).open||now-r.quoteAt>90000)?'DATED':r.status});
    return {status:s.status,reason:s.reason,feed:'IEX (free; not consolidated)',directoryAt:s.directoryAt||null,cycle:s.cycle,cycleAt:s.cycleAt||null,cursor:s.cursor,counts,prioritySymbols:s.assets.filter(a=>a.priority).map(a=>a.symbol),top:rows.filter(r=>r.priority).slice(0,80).map(markDated),topBroad:rows.filter(r=>!r.priority).slice(0,40).map(markDated),...(full?{observations:rows,detailCoverage:s.attempts,assets:s.assets}:{}),mode:'RESEARCH ONLY · NO ORDER ACCESS'};
  }
+ // Independent simulated experiment: directory-backed, fractionable priority
+ // assets plus a small liquidity-screened broad pool. No order routes.
+ function paperUniverse(){
+   const now=clock();
+   if(!s.directoryAt||now-s.directoryAt>=86400000||!session(now).open)return {priority:[],broad:[]};
+   const eligible=s.assets.filter(a=>a.fractionable);
+   const priority=eligible.filter(a=>a.priority).map(a=>a.symbol);
+   const broad=rankObservations(eligible.filter(a=>!a.priority).map(a=>s.observations[a.symbol]).filter(r=>r&&r.price>=5&&r.previousDollarVolume>=1000000&&session(r.scanAt).date===session(now).date)).slice(0,40).map(a=>a.symbol);
+   return {priority,broad};
+ }
  function context(state){
    const observed=rankObservations(Object.values(s.observations)).filter(r=>r.priority||r.eligibleForDeep);
    const directory=s.assets.filter(a=>a.priority).map(a=>a.symbol);
@@ -125,5 +135,6 @@ export function createMarketUniverse(root,{clock=Date.now,env=process.env,fetche
    for(const [symbol,c] of Object.entries(state.charts||{}))if(!charts[symbol]||c.bars?.at(-1)?.time>charts[symbol].bars?.at(-1)?.time)combined[symbol]=c;
    return {...state,charts:combined,researchUniverse:{symbols,priority:[...new Set([...SYMBOLS,...PRIORITY.filter(x=>directory.includes(x))])]}};
  }
- return {init,tick,report,context,stop:()=>{closed=true}};
+ return {init,tick,report,context,paperUniverse,stop:()=>{closed=true}};
 }
+
