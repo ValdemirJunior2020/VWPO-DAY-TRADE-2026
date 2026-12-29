@@ -37,3 +37,29 @@ export function analyze(row,now,marketTrend=null,allowed){
  return {symbol:row.symbol,qualified:Boolean(top)&&!blocks.length,score,reason:blocks.length?blocks.join(' · '):top?.reason||'No setup confirmed',strategy:top?.name||null,strategies:candidates,metrics:m};
 }
 
+
+
+export const BROAD_ENTRY_POLICY='broad-relative-strength-v2';
+// Weak-market exception for virtual broad accounts only. No missing/stale
+// benchmark bypass, no AI opinion, no change to the original analyze() gate.
+export function analyzeBroad(row,now,benchmark,allowed){
+ const bm=benchmark&&benchmark.quoteKind==='ALPACA_IEX'&&fresh(benchmark,now,allowed)&&session(benchmark.time).open&&session(benchmark.time).date===session(now).date?indicators(benchmark,now):null;
+ const trend=bm?(bm.e9>=bm.e21?'UP':'DOWN'):null;
+ const strict=analyze(row,now,trend,allowed);
+ const evidence={policy:BROAD_ENTRY_POLICY,benchmark:benchmark?.symbol??null,trend,exception:false};
+ if(trend!=='DOWN')return {...strict,entryEvidence:evidence};
+ const candidate=analyze(row,now,'UP',allowed);
+ const m=candidate.metrics;
+ if(!candidate.qualified||!m)return {...strict,entryEvidence:{...evidence,reason:'Normal technical gates or setup not qualified'}};
+ const cutoff=m.last.time,start=cutoff-3*FIVE;
+ const alignedReturn=bars=>{
+  const current=validateBars(bars,now).filter(b=>session(b.time).date===session(now).date);
+  const a=current.find(b=>b.time===start),b=current.find(b=>b.time===cutoff);
+  return a&&b&&current.filter(x=>x.time>=start&&x.time<=cutoff).length===4?100*(b.close/a.close-1):null;
+ };
+ const stockReturn=alignedReturn(row.bars),marketReturn=alignedReturn(benchmark.bars);
+ const excess=stockReturn!==null&&marketReturn!==null?stockReturn-marketReturn:null;
+ const strong=candidate.score>=80&&m.relVolume>=1.2&&m.e9>m.e21&&m.last.close>m.vwap&&bm.last.time===cutoff&&stockReturn!==null&&stockReturn>0&&excess!==null&&excess>=.25;
+ const details={...evidence,stockReturn15mPct:stockReturn,benchmarkReturn15mPct:marketReturn,excess15mPct:excess,exception:strong,reason:strong?'Strong stock exception: positive relative momentum and confirmed high-score setup':'Relative-strength exception not qualified'};
+ return strong?{...candidate,reason:'Weak-market relative-strength exception · '+candidate.reason,entryEvidence:details}:{...strict,reason:strict.reason+' · '+details.reason,entryEvidence:details};
+}
