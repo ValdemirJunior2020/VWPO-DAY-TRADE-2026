@@ -1,6 +1,6 @@
 import {session} from './calendar.mjs';
 import {FIVE,fresh,validateBars} from './market-data.mjs';
-export const ADAPTIVE_ID='adaptive-intraday', ADAPTIVE_POLICY='adaptive-v4';
+export const ADAPTIVE_ID='adaptive-intraday', ADAPTIVE_POLICY='adaptive-v5';
 export const ADAPTIVE_POSITION=125;
 const mean=xs=>xs.reduce((a,b)=>a+b,0)/xs.length;
 const pct=(a,b)=>100*(a/b-1);
@@ -22,19 +22,28 @@ export function adaptiveSignal(stock,market){
  const momentum=trend>=.35&&stock15>=.12&&excess>=.10&&last.close>avg&&prev.close<stock[9].close&&market15>=-.18;
  const low=Math.min(...prior.map(b=>b.low));
  const reversal=trend<=-.15&&stock15>=.05&&excess>=.10&&stock[9].low<=low+atr*.25&&last.close>stock[9].close&&last.close<avg+atr&&market15>=-.12;
- if(!momentum&&!reversal)return null;
+ // Independent continuation hypothesis: require an actual multi-bar
+ // breakout, relative strength, positive market context and participation.
+ // Do not relax quote, candle, cost or risk gates to manufacture entries.
+ const continuation=trend>=.35&&stock15>=.15&&excess>=.12&&market15>=0&&volume>=1.15&&
+  last.close>Math.max(...stock.slice(-5,-1).map(b=>b.high))&&
+  prev.close>stock[9].close&&stock[9].close>stock[8].close&&last.close>avg&&
+  last.close-avg<=3*atr;
+ if(!momentum&&!reversal&&!continuation)return null;
  const riskPct=clamp(atrPct*2.5,.30,.65),targetPct=clamp(riskPct*1.5,.45,.98);
- return {strategy:momentum?'V4 trend pullback':'V4 mean reversion',score:Math.min(100,Math.round(70+excess*15+Math.min(volume,3)*3)),riskPct,targetPct,atr,volume,stock15,market15,excess,last};
+ return {strategy:momentum?'V4 trend pullback':reversal?'V4 mean reversion':'V5 relative-strength continuation',score:Math.min(100,Math.round(70+excess*15+Math.min(volume,3)*3)),riskPct,targetPct,atr,volume,stock15,market15,excess,last};
 }
 export function analyzeAdaptive(row,benchmark,now,allowed){
  const fail=reason=>({symbol:row.symbol,qualified:false,score:0,reason});
- if(row.quoteKind!=='ALPACA_IEX'||benchmark?.quoteKind!=='ALPACA_IEX'||!fresh(row,now,allowed)||!fresh(benchmark,now,['VOO','SPY'])||!session(now).open||session(row.time).date!==session(now).date||session(benchmark.time).date!==session(now).date)return fail('V4: verified IEX quotes required');
+ if(row.quoteKind!=='ALPACA_IEX'||benchmark?.quoteKind!=='ALPACA_IEX'||!fresh(row,now,allowed)||!fresh(benchmark,now,['VOO','SPY'])||!session(now).open||session(row.time).date!==session(now).date||session(benchmark.time).date!==session(now).date)return fail('V5: verified IEX quotes required');
  const date=session(now).date;
  const recent=r=>validateBars(r.bars,now).filter(b=>session(b.time).date===date).slice(-12);
  const stock=recent(row),market=recent(benchmark),last=stock.at(-1);
- if(!last||now-last.time-FIVE>390000||Math.abs(pct(row.price,last.close))>.23||row.ask>last.close*1.0028||(row.ask-row.bid)/((row.ask+row.bid)/2)>.0015)return fail('V4: stale candles, spread or quote drift');
+ if(!last||now-last.time-FIVE>390000||Math.abs(pct(row.price,last.close))>.23||row.ask>last.close*1.0028||(row.ask-row.bid)/((row.ask+row.bid)/2)>.0015)return fail('V5: stale candles, spread or quote drift');
+ if(stock.length!==12||market.length!==12)return fail('V5: insufficient completed candles');
+ if(stock.some((b,i)=>b.time!==market[i].time||i&&b.time-stock[i-1].time!==FIVE))return fail('V5: stock and benchmark candles not contiguous/aligned');
  const s=adaptiveSignal(stock,market);
- if(!s)return fail('V4: awaiting confirmed pullback or reversal');
+ if(!s)return fail('V5: no confirmed pullback, reversal or continuation');
  return {symbol:row.symbol,qualified:true,score:s.score,reason:s.strategy,strategy:s.strategy,metrics:{last:s.last,atr:s.atr},entryEvidence:{policy:ADAPTIVE_POLICY,riskPct:s.riskPct,targetPct:s.targetPct,stockReturn15mPct:s.stock15,benchmarkReturn15mPct:s.market15,excess15mPct:s.excess,relativeVolume:s.volume}};
 }
 // Historical diagnostic: one independent $125 trade per symbol at a time,
@@ -71,7 +80,7 @@ export function replayReport(charts,now){
  if(!bm)return {status:'WAITING',symbols:0,trades:0,net:0,strategies:[]};
  const keys=Object.keys(charts).filter(k=>k!==bm.symbol&&charts[k].quoteKind==='ALPACA_IEX').sort().slice(0,60);
  const trades=keys.flatMap(k=>replayAdaptive(charts[k].bars,bm.bars,now));
- const strategies=['V4 trend pullback','V4 mean reversion'].map(strategy=>{
+ const strategies=['V4 trend pullback','V4 mean reversion','V5 relative-strength continuation'].map(strategy=>{
   const x=trades.filter(t=>t.strategy===strategy),win=x.filter(t=>t.net>0),loss=x.filter(t=>t.net<0),grossLoss=-loss.reduce((a,t)=>a+t.net,0);
   return {strategy,trades:x.length,wins:win.length,net:r2(x.reduce((a,t)=>a+t.net,0)),profitFactor:grossLoss? r2(win.reduce((a,t)=>a+t.net,0)/grossLoss):null};
  });
