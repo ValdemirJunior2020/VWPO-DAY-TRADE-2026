@@ -15,3 +15,28 @@ test('unapproved, stale, non-IEX and closed quotes cannot buy',()=>{const f=feed
 test('held symbols can exit after rotating out; intraday exits on loss',()=>{const s=step(enableBroad(newState()),feed(['AVGO']),t);const f=feed([], [row('AVGO',t+1000,95)]);const v=step(s,f,t+1000);assert.equal(v.accounts[2].positions.length,1);assert.equal(v.accounts[3].positions.length,0);assert.ok(v.accounts[3].trades[0].net<0)});
 test('paused broad experiment cannot buy',()=>{const s=enableBroad(newState());s.paused=true;assert.ok(step(s,feed(),t).accounts.slice(2).every(a=>!a.positions.length))});
 test('expanded snapshot makes only GETs to fixed paper/data origins',async()=>{const calls=[];const adapter=async(url,o)=>{calls.push([url,o.method]);return {ok:true,json:async()=>url.endsWith('/account')?{status:'ACTIVE',id:'test'}:url.endsWith('/clock')?{is_open:true}:url.includes('/quotes/')?{quotes:{AVGO:{bp:100.73,ap:100.77,t:new Date(t).toISOString()}}}:{bars:{AVGO:c.map(b=>({t:new Date(b.time).toISOString(),o:b.open,h:b.high,l:b.low,c:b.close,v:b.volume}))}}}};const d=await alpacaSnapshot(t,{VWPO_ALPACA_KEY:'x',VWPO_ALPACA_SECRET:'y'},adapter,['AVGO']);assert.equal(d.rows[0].symbol,'AVGO');assert.ok(calls.every(([url,method])=>method==='GET'&&/^https:\/\/(paper-api|data)\.alpaca\.markets\/v2\//.test(url)&&!url.includes('/orders')))});
+
+const downBenchmark=()=>{const b=row('VOO');b.bars=c.map((x,i)=>bar(x.time,106-i*.12,1000));const p=b.bars.at(-1).close;return {...b,price:p,bid:p-.02,ask:p+.02}};
+test('weak market permits only independently strong broad setups, original hard block remains',()=>{
+ const s=step(enableBroad(newState()),{...feed(['NVDA','AVGO']),rows:[downBenchmark(),row('NVDA')]},t);
+ assert.ok(s.accounts.slice(0,2).every(a=>!a.positions.length));
+ assert.ok(s.accounts.slice(2).every(a=>a.positions.length===2));
+ assert.ok(s.broadExperiment.candidates.every(c=>c.entryEvidence?.exception===true&&c.entryEvidence.excess15mPct>=.25));
+ assert.ok(s.accounts[2].positions.every(p=>p.entryEvidence.policy==='broad-relative-strength-v2'));
+});
+test('weak-market exception fails closed for stale, missing or unaligned benchmark',()=>{
+ for(const benchmark of [null,{...downBenchmark(),time:t-90001},{...downBenchmark(),bars:downBenchmark().bars.filter(b=>b.time<t-300000)}]){
+ const s=step(enableBroad(newState()),{...feed(['AVGO']),rows:benchmark?[benchmark]:[]},t);
+ assert.ok(s.accounts.slice(2).every(a=>!a.positions.length));
+ }
+});
+test('weak market does not admit weak or stale stock signals',()=>{
+ const weak={...row('AVGO'),bars:downBenchmark().bars,price:downBenchmark().price,bid:downBenchmark().bid,ask:downBenchmark().ask};
+ const s=step(enableBroad(newState()),{...feed(['AVGO','JPM'],[weak,row('JPM',t-90001)]),rows:[downBenchmark()]},t);
+ assert.ok(s.accounts.slice(2).every(a=>!a.positions.length));
+});
+test('weak-market audit preserves the entry policy on closed trades',()=>{
+ const s=step(enableBroad(newState()),{...feed(['AVGO']),rows:[downBenchmark()]},t);
+ const next=step(s,{...feed([], [row('AVGO',t+1000,110)]),rows:[{...downBenchmark(),time:t+1000}]},t+1000);
+ assert.ok(next.accounts.slice(2).every(a=>a.trades[0].entryEvidence.exception===true));
+});
