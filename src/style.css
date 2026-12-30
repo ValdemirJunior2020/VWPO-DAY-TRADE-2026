@@ -2,3 +2,20 @@
 .evidence{margin-top:13px;border-top:1px solid #2c4651;padding-top:9px}.evidence h4{margin:0 0 6px;font-size:10px;color:#a9c6c8}.evidence a{display:block;font-size:10px;line-height:1.5;color:#91dccd;padding:6px 0}.evidence a:hover{text-decoration:underline}.evidence small{display:block;font-size:9px;color:#819ca8}
 
 .research-json{white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto;background:#0b1821;border-radius:6px;padding:12px;color:#c5e6e9;font-size:12px}.strategy-list details{margin-top:12px}.strategy-list summary{cursor:pointer;color:#79cfcf}
+
+/* Hermes stays visibly distinct from paper execution controls. */
+.sidebar nav button.hermes-nav,.hermes-action{background:#ff319e;color:#20091c;border:1px solid #ff74be;font-weight:800;border-radius:8px;}
+.sidebar nav button.hermes-nav:hover,.hermes-action:hover:not(:disabled){background:#ff70ba;color:#20091c;}
+.sidebar nav button.hermes-nav.nav-active{box-shadow:0 0 0 2px #ff92ca inset;color:#20091c;}
+.sidebar nav button.hermes-nav span{color:inherit}
+.hermes-panel{border-color:#6b3256}
+.hermes-pill{color:#ff9bce;border:1px solid #7a3b65;background:#37152d}
+.hermes-controls{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:16px;margin:18px 0;background:#171c29;border:1px solid #64304f;border-radius:9px}
+.hermes-controls p{margin-top:8px}
+.hermes-action{padding:12px 18px;flex-shrink:0}
+.hermes-results{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:16px 0}
+.hermes-results article,.hermes-panel details article{padding:14px;border:1px solid #35404f;border-radius:8px;background:#111e29;overflow-wrap:anywhere}
+.hermes-results h3{color:#ff9bce}
+.hermes-panel li{margin:8px 0;line-height:1.5}
+.hermes-panel details{margin-top:16px}
+.hermes-panel details summary{cursor:pointer}
