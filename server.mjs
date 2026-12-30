@@ -5,6 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {snapshot,alpacaSnapshot,SYMBOLS} from './market-data.mjs';
 import {session} from './calendar.mjs';
 import {newState,step,publicState,enableHybrid,isBroad,BROAD_IDS,ADAPTIVE_ID,HYBRID_ID} from './engine.mjs';
+import {createHermesResearch} from './hermes-research.mjs';
 import {createFreeResearch} from './free-research.mjs';
 import {createMarketUniverse} from './market-universe.mjs';
 import {decisionRecord,journalSummary,appendDecision} from './decision-journal.mjs';
@@ -32,7 +33,9 @@ const freeResearch=createFreeResearch(root);
 await freeResearch.init().catch(()=>{});
 const universe=createMarketUniverse(root);
 await universe.init().catch(()=>{});
-const exportedState=(full=false)=>({...publicState(full?state:{...state,broadAuditHistory:undefined}),freeResearch:freeResearch.report(full),universeResearch:universe.report(full)});
+const hermes=createHermesResearch(root);
+await hermes.init();
+const exportedState=(full=false)=>({...publicState(full?state:{...state,broadAuditHistory:undefined}),freeResearch:freeResearch.report(full),universeResearch:universe.report(full),hermesResearch:hermes.report()});
 let serial=Promise.resolve(),busy=false,shutting=false;
 function transaction(fn){const p=serial.then(fn);serial=p.catch(()=>{});return p}
 async function baseline(){
@@ -95,6 +98,13 @@ const server=http.createServer(async(req,res)=>{
   if(req.method==='GET'&&url.pathname==='/api/health')return send(res,200,{service:'vwpo-research-lab',mode:'SIMULATED_ONLY',status:state.feed.status,paused:state.paused});
   if(req.method==='GET'&&url.pathname==='/api/state')return send(res,200,exportedState());
   if(req.method==='GET'&&url.pathname==='/api/export'){res.writeHead(200,{'Content-Type':'application/json','Content-Disposition':'attachment; filename="vwpo-research-report.json"','Cache-Control':'no-store'});return res.end(JSON.stringify(exportedState(true),null,2))}
+  if(req.method==='POST'&&url.pathname==='/api/hermes/review'){
+   if(!origin.has(req.headers.origin)||req.headers['content-type']!=='application/json')return send(res,403,{error:'Local origin only'});
+   let body='';for await(const chunk of req){body+=chunk;if(body.length>64)return send(res,413,{error:'Too large'})}
+   if(body.trim()!=='{}')return send(res,400,{error:'Only the fixed paper review is supported'});
+   if(!hermes.report().configured||hermes.report().running||hermes.report().memoryWarning)return send(res,409,hermes.report());
+   void hermes.review(publicState(state));return send(res,202,hermes.report());
+  }
   if(req.method==='POST'&&url.pathname==='/api/control'){
    if(!origin.has(req.headers.origin)||req.headers['content-type']!=='application/json')return send(res,403,{error:'Local origin only'});
    let body='';for await(const chunk of req){body+=chunk;if(body.length>512)return send(res,413,{error:'Too large'})}
@@ -110,7 +120,7 @@ const server=http.createServer(async(req,res)=>{
 server.on('error',async()=>{await unlink(lock).catch(()=>{});console.error('Research port unavailable; Lion untouched.');process.exit(1)});
 server.listen(port,'127.0.0.1',()=>{console.log('Alpaca Research: http://127.0.0.1:'+port+' · SIMULATED ONLY');void tick()});
 const timer=setInterval(tick,60000);
-async function stop(){if(shutting)return;shutting=true;clearInterval(timer);server.close();freeResearch.stop();universe.stop();await serial;await unlink(lock).catch(()=>{});process.exit(0)}
+async function stop(){if(shutting)return;shutting=true;clearInterval(timer);server.close();freeResearch.stop();universe.stop();hermes.stop();await serial;await unlink(lock).catch(()=>{});process.exit(0)}
 process.on('SIGINT',stop);process.on('SIGTERM',stop);
 
 
